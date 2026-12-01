@@ -341,6 +341,8 @@ def parser():
     command = leaf(commands, 'down', 'Stop a Colab runtime and unregister its machine (remote files are lost)', ('session',), dangerous=True)
     command.add_argument('--keep-machine', action='store_true', help='Keep the workbench machine entry after stopping the runtime')
     command.add_argument('--force', action='store_true', help='Stop even if active or queued runs exist on this machine')
+    from .cli_dev import add_dev_parser
+    add_dev_parser(groups, leaf)
     return root
 
 
@@ -409,6 +411,9 @@ def dispatch(args):
     if args.group in {'layer', 'env', 'state'}:
         from .cli_layers import dispatch_layers
         return dispatch_layers(args, config)
+    if args.group == 'dev':
+        from .cli_dev import dispatch_dev
+        return dispatch_dev(args, config)
     if args.group == 'run' and args.action == 'wait':
         from .cli_run_wait import dispatch_run_wait
         return dispatch_run_wait(args, config)

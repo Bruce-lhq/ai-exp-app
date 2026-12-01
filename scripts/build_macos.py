@@ -18,6 +18,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arch',choices=['arm64','x86_64'],default=platform.machine())
     parser.add_argument('--skip-web',action='store_true')
+    parser.add_argument('--skip-dmg',action='store_true',help='Skip CLI tarball and DMG creation (faster local reinstall)')
     args=parser.parse_args()
     if args.arch != platform.machine():
         raise SystemExit('请在目标架构的 macOS runner/Python 上构建，不能跨架构冻结 Python')
@@ -43,6 +44,9 @@ def main():
     (APP / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps(info))
     subprocess.run(["swift", "-sdk", SDK, str(ROOT / "scripts" / "make_icon.swift"), str(resources)], check=True)
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(APP)], check=True)
+    if args.skip_dmg:
+        print(APP)
+        return
     staging=ROOT/'dist'/'installer'
     staging.mkdir(exist_ok=True)
     target=staging/APP.name

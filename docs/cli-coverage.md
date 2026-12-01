@@ -7,6 +7,7 @@
 | 界面操作 | 命令 | 说明 |
 | --- | --- | --- |
 | 打开桌面／网页 | `desktop` / `service start` | 后者返回本机网页地址 |
+| 开发期一键重装 macOS 桌面应用 | `dev reinstall [--skip-web] [--with-dmg] [--no-restart] [--dry-run]` | 自动构建 `AI Experiment.app`、安全停止旧桌面壳与本机服务、覆盖安装到 `~/Applications/`、清理 `.local/` 临时目录并重启（不影响 `run wait` / `task wait`） |
 | 查看版本与后台健康 | `doctor` / `service status` | 普通 doctor 只请求本地；`doctor --remote` 单独探测，不更新 App 连接状态 |
 | 查看／修改工作空间设置 | `config show` / `config set --file settings.json` | 使用 `local_settings` 内的设置对象；合并提供的字段 |
 | 查看／切换实验范式模式（预训练／后训练／自定义） | `config mode` / `config mode --set pretrain` / `config mode --file modes.json` | 控制侧边栏页面组合与监控默认布局重心（连续轨迹曲线 vs 阶段评测与队列） |

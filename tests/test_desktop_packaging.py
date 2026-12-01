@@ -75,3 +75,29 @@ def test_macos_bundle_version_matches_bundled_backend(tmp_path, monkeypatch):
     assert info['CFBundleVersion'] == '1.2.3'
     assert 'AIExperimentRoot' not in info
     assert (macos.APP / 'Contents/Resources/server/ai-experiment').is_file()
+
+
+def test_macos_build_skip_dmg_skips_release_archives(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    monkeypatch.setenv('SDKROOT', str(tmp_path / 'sdk'))
+    spec = importlib.util.spec_from_file_location('macos_builder_skip', ROOT / 'scripts/build_macos.py')
+    macos = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(macos)
+    monkeypatch.setattr(macos, 'ROOT', tmp_path)
+    monkeypatch.setattr(macos, 'APP', tmp_path / 'dist/AI Experiment.app')
+    monkeypatch.setattr(macos.platform, 'machine', lambda: 'arm64')
+    monkeypatch.setattr('sys.argv', ['build_macos.py', '--arch', 'arm64', '--skip-web', '--skip-dmg'])
+    (tmp_path / 'web/dist').mkdir(parents=True)
+    frozen = tmp_path / 'frozen'
+    frozen.mkdir()
+    (frozen / 'ai-experiment').write_text('bundled executable')
+    monkeypatch.setattr(macos, 'freeze_cli', lambda **kwargs: frozen)
+    monkeypatch.setattr(macos, 'write_licenses', lambda path: None)
+    archived = []
+    monkeypatch.setattr(macos, 'archive_cli', lambda *args: archived.append(args))
+    commands = []
+    monkeypatch.setattr(macos.subprocess, 'run', lambda cmd, **kwargs: commands.append(cmd))
+    macos.main()
+    assert archived == []
+    assert all(cmd[0] != 'hdiutil' for cmd in commands)
+    assert (macos.APP / 'Contents/Resources/server/ai-experiment').is_file()
