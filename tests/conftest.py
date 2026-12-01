@@ -3,6 +3,15 @@ import sys
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def reset_ssh_connection_gate():
+    """登录退避闸门是进程级全局状态；测试间互不泄漏退避延迟。"""
+    from ai_exp_app.transport import ssh
+    ssh._gate_reset()
+    yield
+    ssh._gate_reset()
+
+
 REMOTE_PROCESS_MODULES = {
     'test_adoption.py', 'test_remote_core.py', 'test_remote_runtime.py',
     'test_remote_submission.py', 'test_generic_remote.py', 'test_snapshots.py',

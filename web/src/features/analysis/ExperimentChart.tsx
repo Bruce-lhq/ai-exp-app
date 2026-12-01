@@ -4,12 +4,16 @@ import { useDarkTheme } from "../../app/theme";
 export type Series = {
   id: string;
   name: string;
-  points: { x: number; y: number }[];
+  snapshot_tokens?: number;
+  taskIndex?: number;
+  points: { x: number; y: number; label?: string }[];
 };
 export type ChartSettings = {
   metric: string;
   xAxis: string;
   title: string;
+  titlePrefix?: string;
+  titleOverrides?: Record<string, string>;
   xLabel: string;
   yLabel: string;
   xScale: "linear" | "logarithmic";
@@ -17,10 +21,12 @@ export type ChartSettings = {
   width: number;
   height: number;
   pixelRatio: number;
+  xRangeVersion?: 1;
   xMin?: number;
   xMax?: number;
   yMin?: number;
   yMax?: number;
+  taskLabels?: string[];
 };
 export const palette = [
   "#4C78A8",
@@ -58,6 +64,13 @@ export function chartConfiguration(
   dark = false,
 ) {
   const colors = seriesColors(series, appearance);
+  const layerTicks = settings.xAxis === "layer_tick";
+  const tasks = settings.xAxis === "task" ? settings.taskLabels : undefined;
+  const stages = !!tasks || settings.xAxis === "stage";
+  const markers = ["circle", "rect", "triangle", "rectRot", "crossRot", "star"] as const;
+  const positions = [...new Set(series.flatMap((s) => s.points.map((p) => p.x)))].sort((a, b) => a-b);
+  const labels = new Map(series.flatMap((s) => s.points.map((p) => [p.x, p.label || String(p.x)] as const)));
+  const displayX = (x: number) => layerTicks ? positions.indexOf(x)+1 : settings.xAxis === "tokens" ? x/1e9 : x;
   const ink = dark ? "#e1e9f4" : "#666666";
   const fontFamily = '"Hiragino Sans GB", "DejaVu Sans", sans-serif';
   return {
@@ -72,14 +85,16 @@ export function chartConfiguration(
             (settings.xScale !== "logarithmic" || p.x > 0) &&
             (settings.yScale !== "logarithmic" || p.y > 0),
         ).map((p) => ({
-          x: settings.xAxis === "tokens" ? p.x / 1_000_000_000 : p.x,
+          x: displayX(p.x),
           y: p.y,
         })),
         borderColor: colors[i],
         backgroundColor: colors[i],
         borderWidth: 2.6,
         // The reference plot samples densely; visible markers make sparse runs look like bubbles.
-        pointRadius: 0,
+        pointRadius: stages ? 3.5 : 0,
+        ...(tasks ? { pointStyle:markers[(s.taskIndex ?? 0)%markers.length], borderDash:[[],[6,3],[2,3],[8,3,2,3]][(s.taskIndex ?? 0)%4] } : {}),
+        ...(stages ? { segment: { borderColor: (ctx: { p0: { parsed: {x: number} }; p1: { parsed: {x: number} } }) => ctx.p1.parsed.x - ctx.p0.parsed.x > 1 ? "transparent" : colors[i] } } : {}),
         pointHoverRadius: 4,
         tension: 0,
       })),
@@ -100,11 +115,17 @@ export function chartConfiguration(
           padding: { top: 8, bottom: 18 },
         },
         legend: {
-          display: false,
+          display: !!tasks,
+          labels: {usePointStyle:true, color:ink},
         },
         tooltip: {
           titleFont: { family: fontFamily, size: 16 },
           bodyFont: { family: fontFamily, size: 15 },
+          ...(layerTicks ? { callbacks: { title: (items: any[]) => labels.get(positions[items[0]?.parsed.x-1]) || "" } } : {}),
+          ...(tasks ? { callbacks: {
+            title: (items: any[]) => tasks[items[0]?.parsed.x-1] ?? "",
+            label: (item: any) => item.dataset.label + "  " + item.parsed.y.toFixed(2) + "%",
+          } } : {}),
         },
       },
       scales: {
@@ -113,7 +134,14 @@ export function chartConfiguration(
           title: { color: ink, display: true, text: settings.xLabel || settings.xAxis, font: { family: fontFamily, size: 17 } },
           min: settings.xMin,
           max: settings.xMax,
-          ticks: { color: ink, font: { family: fontFamily, size: 15 } },
+          ...(layerTicks ? { afterBuildTicks: (scale: any) => { scale.ticks = positions.map((_, i) => ({ value: i+1 })); } } : {}),
+          ...(tasks ? {min:0.8,max:tasks.length+0.2,afterBuildTicks:(scale:any)=>{scale.ticks=tasks.map((_,i)=>({value:i+1}));}} : {}),
+          ticks: { color: ink, font: { family: fontFamily, size: layerTicks ? 11 : 15 },
+            ...(settings.xAxis === "stage" ? { stepSize: 1, precision: 0 } : {}),
+            ...(tasks ? {autoSkip:false,maxRotation:75,callback:(value:string|number)=>tasks[Number(value)-1] ?? ''} : {}),
+            ...(layerTicks ? { autoSkip: false, minRotation: 90, maxRotation: 90, callback: (value: string | number) => labels.get(positions[Number(value)-1]) || "" } :
+              settings.xAxis === "layer" ? { stepSize: 1, callback: (value: string | number) => Number.isInteger(Number(value)) ? `L${value}` : "" } : {}),
+          },
           grid: { color: dark ? "#34435a" : "#D7E0EA", lineWidth: 1 },
           border: { color: dark ? "#61738e" : undefined },
         },
@@ -200,7 +228,7 @@ export function chartConfiguration(
           ctx.restore();
         },
       },
-    ],
+    ].filter(plugin=>!tasks || plugin.id === "white-background"),
   };
 }
 export function ExperimentChart({
@@ -237,7 +265,7 @@ export function ExperimentChart({
   }, [series, settings, appearance, compact, dark]);
   return (
     <>
-    {compact && <ul className="mobile-chart-legend" aria-label="曲线图例">{series.map((item, index) => <li key={item.id}><i style={{ borderColor: seriesColors(series, appearance)[index] }} />{appearance[item.id]?.name || item.name}</li>)}</ul>}
+    {compact && !settings.taskLabels && <ul className="mobile-chart-legend" aria-label="曲线图例">{series.map((item, index) => <li key={item.id}><i style={{ borderColor: seriesColors(series, appearance)[index] }} />{appearance[item.id]?.name || item.name}</li>)}</ul>}
     <div className="chart" style={{ aspectRatio: `${settings.width} / ${settings.height}` }}>
       <canvas
         ref={canvas}

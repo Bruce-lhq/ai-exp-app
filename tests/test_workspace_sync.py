@@ -220,3 +220,29 @@ def test_other_hosts_with_same_paths_remain_local(tmp_path):
     assert len(hs.list('projects')) == 1 and not hs.list('history')
     assert cs.get('projects', 'other')['name'] == 'different GPU'
     assert client.status()['other_host_count'] == 2
+
+
+def test_split_chart_titles_survive_real_projection_both_directions_and_restart(tmp_path):
+    hs, cs, hub, client = pair(tmp_path)
+    key = 'shared_view:analysis'
+    settings = {'metric': 'val_ppl', 'title': 'llt5B 验证集困惑度',
+                'titlePrefix': 'llt5B',
+                'titleOverrides': {'val_ppl': '验证集困惑度', 'R_mean': '半径均值', 'R_min': ''}}
+    cs.put('preferences', key, {'settings': {**settings, 'theme': 'dark'}, 'appearance': {}})
+    assert not client.reconcile(hub.exchange)['pending']
+    assert hs.get('preferences', key) == {'settings': settings, 'appearance': {}}
+    projected = hub.exchange({'changes': []})['records']
+    assert next(record for record in projected if record['key'] == key)['data']['settings'] == settings
+
+    # The phone changes prefix and resets one metric, while preserving other overrides.
+    phone_view = hs.get('preferences', key)
+    phone_view['settings'].update(metric='R_mean', titlePrefix='', title='R_mean 图')
+    del phone_view['settings']['titleOverrides']['R_mean']
+    hs.put('preferences', key, phone_view)
+    client = SyncEngine(cs)
+    assert not client.reconcile(hub.exchange)['pending']
+    assert cs.get('preferences', key) == phone_view
+    for _ in range(2):
+        assert not client.reconcile(hub.exchange)['pending']
+        assert cs.get('preferences', key) == phone_view
+        assert hs.get('preferences', key) == phone_view

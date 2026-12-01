@@ -7,6 +7,8 @@ import string
 import tempfile
 from .snapshot import create_snapshot
 from .state import AgentError
+from .preview import read_preview
+from .environment import project_environment, validate_environment
 
 PYTHON = 'python3'
 
@@ -18,8 +20,16 @@ def directory(path):
     return path.resolve()
 
 
+def integration_manifest_path(path):
+    base = Path(path)
+    layered = base / 'workbench' / 'workbench.project.json'
+    if layered.is_file():
+        return layered
+    return base / 'workbench.project.json'
+
+
 def integration(path, override=None):
-    manifest = Path(path) / 'workbench.project.json'
+    manifest = integration_manifest_path(path)
     value = override if override is not None else json.loads(manifest.read_text()) if manifest.exists() else {}
     return validate_profile(value)
 
@@ -41,11 +51,7 @@ def validate_profile(document):
         raise AgentError('INTEGRATION_PARAMETERS', 'parameter_style 必须是 cli 或 json')
     if value.get('parameter_style') == 'json' and not any('{parameter_file}' in arg for arg in command):
         raise AgentError('INTEGRATION_PARAMETERS', 'json 参数模式需要 command 中的 {parameter_file}')
-    if not isinstance(value.get('environment', {}), dict):
-        raise AgentError('INTEGRATION_ENVIRONMENT', 'environment 必须是对象')
-    for key,item in value.get('environment',{}).items():
-        if not isinstance(key,str) or not key or '=' in key or not isinstance(item,str) or '\0' in key+item:
-            raise AgentError('INTEGRATION_ENVIRONMENT','环境变量名称和值必须是字符串；名称不能包含 =')
+    validate_environment(value.get('environment', {}))
     for option in ('entrypoint','parser_function'):
         if not isinstance(value[option],str) or not value[option]:
             raise AgentError('INTEGRATION_SCHEMA', option + ' 必须是字符串')
@@ -57,6 +63,16 @@ def validate_profile(document):
     runtime = value.get('runtime', {})
     if not isinstance(runtime, dict) or ('workers_parameter' in runtime and (not isinstance(runtime['workers_parameter'], str) or not runtime['workers_parameter'])):
         raise AgentError('INTEGRATION_SCHEMA', 'runtime 必须是对象，workers_parameter 必须是参数名称')
+    if runtime.get('gpu_allocation', 'fixed') not in ('fixed', 'elastic'):
+        raise AgentError('INTEGRATION_SCHEMA', 'runtime.gpu_allocation 必须为 fixed 或 elastic')
+    if runtime.get('gpu_allocation') == 'elastic' and runtime.get('workers_parameter'):
+        raise AgentError('INTEGRATION_SCHEMA', '弹性独立副本不能绑定分布式训练进程数')
+    if 'same_gpu_eval' in runtime:
+        from .same_gpu_eval import validate
+        try:
+            validate(runtime['same_gpu_eval'])
+        except ValueError as exc:
+            raise AgentError('INTEGRATION_SCHEMA', str(exc)) from exc
     resume = value.get('resume')
     if resume is not None:
         if not isinstance(resume,dict) or not isinstance(resume.get('validator'),list) or not resume['validator'] or any(not isinstance(a,str) for a in resume['validator']):
@@ -64,7 +80,10 @@ def validate_profile(document):
         checkpoint = resume.get('checkpoint','latest.pt')
         if not isinstance(checkpoint,str) or Path(checkpoint).is_absolute() or '..' in Path(checkpoint).parts:
             raise AgentError('INTEGRATION_RESUME','checkpoint 必须是实验目录中的相对文件路径')
-    launch_keys={'python','run_dir','resume','gpu_count','gpu_ids','project_dir','parameter_file'}
+    if 'reconfigure' in value:
+        from .reconfigure import validate_recovery
+        validate_recovery(value['reconfigure'])
+    launch_keys={'python','run_dir','resume','gpu_count','gpu_ids','project_dir','parameter_file','env_file'}
     def placeholders(args,allowed):
         try:
             for arg in args:
@@ -96,7 +115,7 @@ def validate_profile(document):
 def inspect_project(payload):
     path = directory(payload['path'])
     result = dict(path=str(path), git=False, branches=[], commit=None, branch=None, dirty=False,
-                  supported=bool(payload.get('integration')) or (path/'workbench.project.json').is_file() or (path/'train.py').is_file())
+                  supported=bool(payload.get('integration')) or integration_manifest_path(path).is_file() or (path/'train.py').is_file())
     git = subprocess.run(['git','-C',str(path),'rev-parse','--show-toplevel'],text=True,capture_output=True)
     if git.returncode == 0:
         def command(*args):
@@ -111,6 +130,7 @@ def schema_fields(profile, path):
         return fields(path, profile['entrypoint'], profile['parser_function'])
     result = []
     for item in profile['parameters']:
+        if item.get('hidden'): continue
         key = item.get('name', item.get('key'))
         kind = item.get('type', item.get('kind', 'string'))
         if not isinstance(key, str) or not key or kind not in ('integer','number','number_or_choice','boolean','string'):
@@ -122,18 +142,20 @@ def schema_fields(profile, path):
         if action not in ('_StoreAction','_StoreTrueAction','_StoreFalseAction'):
             raise ValueError('参数 action 不受支持')
         default = item.get('default')
-        valid = default is None or (kind == 'string' and isinstance(default,str)) or (kind == 'boolean' and isinstance(default,bool)) or (kind == 'integer' and isinstance(default,int) and not isinstance(default,bool)) or (kind in ('number','number_or_choice') and isinstance(default,(int,float)) and not isinstance(default,bool)) or (kind == 'number_or_choice' and isinstance(default,str) and default in item.get('choices',[]))
+        valid = (isinstance(default,list) and bool(item.get('layerwise'))) or (default == 'inf' and bool(item.get('layerwise', {}).get('allow_inf'))) or default is None or (kind == 'string' and isinstance(default,str)) or (kind == 'boolean' and isinstance(default,bool)) or (kind == 'integer' and isinstance(default,int) and not isinstance(default,bool)) or (kind in ('number','number_or_choice') and isinstance(default,(int,float)) and not isinstance(default,bool)) or (kind == 'number_or_choice' and isinstance(default,str) and default in item.get('choices',[]))
         if not valid:
             raise ValueError('参数默认值类型错误：' + key)
         choices = item.get('choices')
         if choices is not None and (not isinstance(choices,list) or not choices):
             raise ValueError('choices 必须是非空数组：' + key)
-        if choices and default is not None and default not in choices:
+        if choices and default is not None and not isinstance(default,list) and default not in choices:
             raise ValueError('默认值不在 choices 中：' + key)
         result.append(dict(key=key,flags=flags,kind=kind,nullable=item.get('nullable',item.get('default') is None),
                            has_default='default' in item,default=item.get('default'),required=item.get('required',False),
                            choices=item.get('choices'),group=item.get('group','参数'),help=item.get('help',''),
                            constraints=item.get('constraints',{}),action=action))
+        for metadata in ('multi_select', 'choices_when', 'layerwise', 'aliases', 'value_aliases', 'visible_when'):
+            if metadata in item: result[-1][metadata] = item[metadata]
     if len({item['key'] for item in result}) != len(result):
         raise ValueError('参数名称不能重复')
     return result
@@ -150,5 +172,12 @@ def read_schema(payload):
             fields = [f for f in schema_fields(profile, snapshot['path']) if f['key'] not in controlled]
         except Exception as exc:
             raise AgentError('SCHEMA_UNSUPPORTED','无法读取项目参数；请提供 workbench.project.json 参数定义',str(exc)) from exc
-        return dict(fields=fields,integration=profile,controlled_keys=controlled,code_fingerprint=snapshot['id'],
-                    schema_fingerprint=hashlib.sha256(json.dumps({'fields':fields,'integration':profile},sort_keys=True).encode()).hexdigest())
+        preview = None
+        warnings = []
+        try:
+            preview = read_preview(snapshot['path'], profile.get('preview'))
+        except (ValueError, OSError) as exc:
+            warnings.append({'message': '本地参数量预览不可用：' + str(exc)})
+        return dict(fields=fields,integration=profile,environment=project_environment(profile,payload.get('environment')),
+                    preview=preview,warnings=warnings,controlled_keys=controlled,code_fingerprint=snapshot['id'],
+                    schema_fingerprint=hashlib.sha256(json.dumps({'fields':fields,'integration':profile,'preview':preview},sort_keys=True).encode()).hexdigest())

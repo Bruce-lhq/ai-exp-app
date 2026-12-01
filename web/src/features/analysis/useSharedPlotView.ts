@@ -1,5 +1,8 @@
+import { machineStorage } from "../../app/machine";
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api } from "../../app/api";
+import { normalizeChartTitle } from "./ChartTitleInputs";
+import { normalizeAxis } from "./axes";
 import type { ChartSettings } from "./ExperimentChart";
 type Appearance = Record<string, { name?: string; color?: string; order?: number }>;
 type View = { settings: ChartSettings; appearance: Appearance };
@@ -8,8 +11,13 @@ export function useSharedPlotView(settings: ChartSettings, appearance: Appearanc
   notify: (message: string) => void) {
   const current = useRef<View>({ settings, appearance });
   current.current = { settings, appearance };
-  const baseline = useRef(localStorage.getItem("analysis.shared-baseline") || JSON.stringify(current.current));
-  const remember = (value: string) => { baseline.current = value; localStorage.setItem("analysis.shared-baseline", value); };
+  const baseline = useRef((() => {
+    try {
+      const saved = JSON.parse(machineStorage.getItem("analysis.shared-baseline") || "null");
+      return saved?.settings ? JSON.stringify({ ...saved, settings: normalizeChartTitle(normalizeAxis(saved.settings)) }) : JSON.stringify(current.current);
+    } catch { return JSON.stringify(current.current); }
+  })());
+  const remember = (value: string) => { baseline.current = value; machineStorage.setItem("analysis.shared-baseline", value); };
   const saving = useRef(false);
   const mounted = useRef(false);
   const [ready, setReady] = useState(false);
@@ -30,7 +38,7 @@ export function useSharedPlotView(settings: ChartSettings, appearance: Appearanc
       const saved = await api<Partial<View>>("/api/workspace-sync/view", undefined, undefined, { background: true });
       if (!mounted.current) return;
       if (saved.settings && saved.appearance && before === JSON.stringify(current.current) && before === baseline.current) {
-        const next = { settings: saved.settings, appearance: saved.appearance };
+        const next = { settings: normalizeChartTitle(normalizeAxis(saved.settings)), appearance: saved.appearance };
         remember(JSON.stringify(next));
         setSettings(next.settings); setAppearance(next.appearance);
       } else if (first && !saved.settings) {

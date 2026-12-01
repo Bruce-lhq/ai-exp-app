@@ -3,8 +3,9 @@ import os
 
 
 class FileLock:
-    def __init__(self, path):
+    def __init__(self, path, *, blocking=False):
         self.path = path
+        self.blocking = blocking
         self.stream = None
 
     def __enter__(self):
@@ -17,10 +18,10 @@ class FileLock:
                     self.stream.write(b'\0')
                     self.stream.flush()
                 self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(self.stream, fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB))
         except OSError as exc:
             self.stream.close()
             self.stream = None

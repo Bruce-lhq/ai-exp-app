@@ -1,0 +1,5 @@
+{
+  "name": "demo-benchmark",
+  "data_asset_id": "demo-data",
+  "metric": "loss"
+}

@@ -57,6 +57,18 @@ The canonical run directory contains `args.json`, `metrics.jsonl`, and `train.lo
 
 Use `tokens_seen` only for genuine token counts, never rename image/example counts into tokens. Choose `step` for those projects. Do not synthesize unsupported metrics or treat a missing metric as zero. The workbench captures command output and records submitted arguments; to show live curves the training program must emit readable numeric observations into the run directory. Minimal project-owned logging integration is preferable to parsing arbitrary prose.
 
+### Progress and ETA (Zero-Config + `progress.json`)
+
+Do **not** add per-project ETA parsers to the workbench. New tasks automatically get ETA through the workbench's 4-tier engine:
+
+1. **Best for multi-stage / custom tasks**: atomically write `{run_dir}/progress.json` (pass `attempt_id` from `os.environ.get("AI_EXP_ATTEMPT_ID")` when available):
+   - Single counter: `{"done": 320, "total": 1000, "unit": "step"}`
+   - Multi-stage weighted: `{"stages": [{"name": "train", "weight": 0.8, "done": 50, "total": 100}, {"name": "eval", "weight": 0.2, "done": 0, "total": 10}]}`
+   - Direct ETA: `{"eta_seconds": 1420, "label": "Stage 3/5"}`
+2. **Zero-config metrics**: logging `step`/`epoch`/`samples_seen` in `metrics.jsonl` alongside `max_steps`/`epochs`/`total_samples` in `args.json` (or `total_steps` inline) automatically produces whole-run ETA.
+3. **Zero-config logs**: standard `tqdm` bars, `ETA:`/`remaining:`, and `Step X/Y` / `Epoch X/Y` in `launch.log`/`train.log` are parsed automatically as phase-local ETA.
+4. **History fallback**: silent black-box runs fall back to the median duration of recent completed runs of the same project.
+
 For existing CSV/nested JSONL, create a separate normalized import directory. Copy relevant non-secret `args.json` and log files if available; do not alter originals. Create a field-map JSON, such as `{"step":"iteration","loss":"train.loss"}`, and run:
 
 ```bash
@@ -94,3 +106,7 @@ Put this object under top-level `resume`. Paths are examples. The core pins one 
 The verifier must return a JSON object on stdout, including `strict`, `compatible`, `verified_state` with `model`, `optimizer`, `scheduler`, `rng`, `data_position`, restored `training`, `runtime.gpu_count`, and `errors`. Include `tokens_seen` only if the project tracks tokens; a non-token project may return `step` for its genuine training position. Do not invent token counts from samples, epochs or steps. These are evidence-backed conclusions, not constants. Inspect the actual trusted checkpoint and proposed configuration; fail with useful errors when state is missing or incompatible. Keep diagnostic messages on stderr. Do not deserialize checkpoints from untrusted sources.
 
 Where authorized, verify by a tiny uninterrupted run versus a stopped-and-resumed run using identical seeds/configuration. Compare training counters, optimizer/scheduler state and next-step results according to the project's determinism guarantees. Use dedicated outputs and available resources, leaving existing work untouched. If resources are not authorized, retain the project-specific verifier and clearly distinguish source-verified capability from a runtime test still pending.
+
+## 接入物理 GPU 迁移
+
+调度层的 `run reconfigure --gpu-ids` 不限定项目。检查项目真实恢复能力：训练复用严格 `resume` 验证器并返回 checkpoint 的 step/token；评估或增量处理用 `reconfigure` 验证器核对输入、代码、已完成结果，并确认原命令能原位继续。对没有保存状态的程序，不可承诺无损热迁移，也不可默认重跑。具体声明和验证收据见 `docs/project-integration.md` 的“同卡数物理 GPU 迁移”。如需要补恢复实现，创建新代码快照并显式使用 `--refresh-code`，保留原快照；不要修改已经运行的快照来掩盖代码变化。

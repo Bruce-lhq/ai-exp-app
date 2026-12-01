@@ -25,7 +25,7 @@ test("plots and tables recover after a local service restart without losing hist
     await route.fulfill({ json: body });
   });
   await page.goto("/");
-  await expect(page.getByText("GPU 未连接", { exact: true })).toBeVisible();
+  await expect(page.getByText("GPU 状态未确认", { exact: true })).toBeVisible();
   expired = true;
   await page.getByRole("button", { name: "画图与列表", exact: true }).click();
   await expect(page.getByRole("img", { name: "val_ppl 实验曲线" })).toBeVisible();

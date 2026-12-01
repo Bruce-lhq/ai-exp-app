@@ -38,7 +38,8 @@ def test_sync_routes_backup_enable_exchange_and_private_paths(tmp_path, monkeypa
 
 def test_shared_view_local_persistence_and_offline_status(tmp_path, monkeypatch):
     app, browser = client(tmp_path, monkeypatch, 'mac')
-    value = {'settings': {'title': 'test'}, 'appearance': {}}
+    value = {'settings': {'metric': 'val_ppl', 'title': 'test val_ppl 图', 'titlePrefix': 'test',
+                          'titleOverrides': {'R_mean': '半径', 'R_min': ''}}, 'appearance': {}}
     assert browser.get('/api/workspace-sync/view').json() == {}
     assert browser.put('/api/workspace-sync/view', json=value).json() == value
     assert browser.get('/api/workspace-sync/view').json() == value

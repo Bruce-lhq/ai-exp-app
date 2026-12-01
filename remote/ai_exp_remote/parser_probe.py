@@ -20,6 +20,14 @@ def namespace(path, entrypoint="train.py", parser_function="build_parser"):
         if str(value).lower() in {'false','0','no','n','off'}: return False
         raise argparse.ArgumentTypeError('invalid boolean')
     scope['str2bool'] = str2bool
+    def normalize_force_dim_correction(value):
+        if isinstance(value, bool): return value
+        value = str(value).strip().lower()
+        if value in {'on', 'true', '1', 'yes'}: return True
+        if value in {'off', 'false', '0', 'no'}: return False
+        if value == 'log': return 'log'
+        raise argparse.ArgumentTypeError('invalid force dimension correction')
+    scope['normalize_force_dim_correction'] = normalize_force_dim_correction
     for node in tree.body:
         if isinstance(node, ast.Assign):
             try: value = ast.literal_eval(node.value)
@@ -39,10 +47,22 @@ def fields(path, entrypoint="train.py", parser_function="build_parser"):
     result = []
     for group in parser._action_groups:
         for action in group._group_actions:
-            if action.dest == 'help' or not action.option_strings: continue
+            if action.dest == 'help' or not action.option_strings or getattr(action, 'workbench_hidden', False): continue
             typ = getattr(action.type, '__name__', '')
             kind = 'integer' if action.type is int else 'number' if action.type is float else 'boolean' if typ in {'str2bool','bool'} or isinstance(action,(argparse._StoreTrueAction,argparse._StoreFalseAction)) else 'string'
             result.append(dict(key=action.dest,flags=action.option_strings,kind=kind,nullable=action.default is None,has_default=not action.required and action.default != argparse.SUPPRESS,default=None if action.default == argparse.SUPPRESS else action.default,required=action.required,choices=list(action.choices) if action.choices else None,group=group.title,help=action.help or '',constraints={},action=type(action).__name__))
+            for name in ('multi_select', 'choices_when', 'layerwise', 'aliases', 'constraints', 'value_aliases', 'visible_when'):
+                metadata = getattr(action, 'workbench_' + name, None)
+                if metadata is not None:
+                    result[-1][name] = metadata
+            result[-1].update(getattr(action, 'workbench_schema_override', {}))
+            if result[-1].get('layerwise'):
+                result[-1]['kind'] = result[-1]['layerwise']['element_type']
+                if result[-1]['layerwise'].get('allow_inf'):
+                    def json_infinity(value):
+                        if isinstance(value, list): return [json_infinity(item) for item in value]
+                        return 'inf' if isinstance(value, float) and value == math.inf else value
+                    result[-1]['default'] = json_infinity(result[-1]['default'])
     return result
 
 

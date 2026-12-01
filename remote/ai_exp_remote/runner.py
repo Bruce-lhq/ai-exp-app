@@ -34,7 +34,11 @@ def execute_attempt(spec_file):
         atomic_json(folder/'supervisor.json',identity(os.getpid()))
         try:
             with open(spec['launch_log'],'ab') as log:
-                process=subprocess.Popen(spec['argv'],cwd=spec['cwd'],env=spec['env'],stdout=log,stderr=log,start_new_session=True,stdin=subprocess.DEVNULL)
+                argv=spec['argv']
+                if spec.get('same_gpu_eval'):
+                    import sys
+                    argv=[sys.executable, str(Path(sys.argv[0]).resolve()), 'same-gpu-eval', str(spec_file)]
+                process=subprocess.Popen(argv,cwd=spec['cwd'],env=spec['env'],stdout=log,stderr=log,start_new_session=True,stdin=subprocess.DEVNULL)
                 atomic_json(folder/'identity.json',identity(process.pid))
                 atomic_json(folder/'exit.json',{'exit_code':process.wait(),'at':time.time()})
         except Exception as exc:

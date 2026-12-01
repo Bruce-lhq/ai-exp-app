@@ -83,3 +83,40 @@ def test_workers_are_gpu_count_only_when_profile_declares_mapping():
     mapped = validate_parameters(schema, parameters, workers_parameter="num_workers")
     assert ordinary["parameters"]["runtime"]["gpu_count"] == 2
     assert mapped["parameters"]["runtime"]["gpu_count"] == 16
+
+
+def test_preset_rename_is_local_and_preserves_exact_parameters(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ai_exp_app.db import Store
+    from ai_exp_app.projects.api import create_router
+    store=Store(tmp_path/'db')
+    parameters={'training':{'removed_parameter':'keep as is','learning_rate':.001},'runtime':{'gpu_count':4}}
+    store.put('presets','one',{'id':'one','project_id':'p','name':'old','parameters':parameters})
+    store.put('presets','two',{'id':'two','project_id':'p','name':'taken','parameters':{}})
+    def no_remote(*args, **kwargs):
+        raise AssertionError('Renaming must not fetch or validate a cloud schema')
+    monkeypatch.setattr('ai_exp_app.projects.api.remote',no_remote)
+    app=FastAPI();app.include_router(create_router(store));client=TestClient(app)
+    result=client.patch('/api/projects/p/presets/one',json={'name':'  renamed  '})
+    assert result.status_code==200
+    assert result.json()=={'id':'one','project_id':'p','name':'renamed','parameters':parameters}
+    assert client.patch('/api/projects/p/presets/one',json={'name':'taken'}).status_code==409
+    assert client.patch('/api/projects/p/presets/one',json={'name':'  '}).status_code==422
+    assert client.patch('/api/projects/other/presets/one',json={'name':'x'}).status_code==404
+    assert Store(tmp_path/'db').get('presets','one')['name']=='renamed'
+    assert Store(tmp_path/'db').get('presets','one')['parameters']==parameters
+
+
+def test_enum_value_aliases_preserve_legacy_resume_semantics():
+    field={'key':'gate','kind':'string','default':'off','has_default':True,
+           'choices':['off','clip','sigmoid','signed'],
+           'value_aliases':[{'from':False,'to':'off'},{'from':True,'to':'clip','resume_to':'signed'},
+                            {'from':'signed','to':'clip','resume_to':'signed'}],
+           'choices_when':{'field':'gate','cases':{'signed':['off','clip','sigmoid']},'allow_on_resume':True}}
+    for value,ordinary,resumed in [(False,'off','off'),(True,'clip','signed'),('signed','clip','signed'),('sigmoid','sigmoid','sigmoid')]:
+        normal=validate_parameters([field],{'gate':value})
+        strict=validate_parameters([field],{'gate':value},is_resume=True)
+        assert normal['errors']==strict['errors']==[]
+        assert normal['parameters']['training']['gate']==ordinary
+        assert strict['parameters']['training']['gate']==resumed

@@ -75,6 +75,9 @@ def create_figure(data, body):
     ax.grid(True, which='minor', color='#EAF0F6', linewidth=.7)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
+    positions = sorted({p['x'] for row in data['series'] for p in row['points']}) if axis == 'layer_tick' else []
+    position_index = {x: i+1 for i, x in enumerate(positions)}
+    labels = {p['x']: p.get('label', str(p['x'])) for row in data['series'] for p in row['points']}
     curves = sorted(data['series'], key=lambda row: appearance.get(row['id'], {}).get('order', 0))
     used = {str(style['color']).lower() for style in appearance.values() if style.get('color')}
     for index, row in enumerate(curves):
@@ -92,7 +95,7 @@ def create_figure(data, body):
             x, y = point['x'], point['y']
             valid = isinstance(x, (int, float)) and math.isfinite(x) and isinstance(y, (int, float)) and math.isfinite(y)
             if valid and (xscale != 'logarithmic' or x > 0) and (yscale != 'logarithmic' or y > 0):
-                x = x/1e9 if axis == 'tokens' else x
+                x = x/1e9 if axis == 'tokens' else position_index[x] if axis == 'layer_tick' else x
                 xs.append(x); ys.append(y); last = (x, y)
             else:
                 xs.append(x/1e9 if axis == 'tokens' else x); ys.append(math.nan)
@@ -100,11 +103,16 @@ def create_figure(data, body):
         if last:
             ax.annotate(format(last[1], '.4g'), last, xytext=(8, 0), textcoords='offset points',
                         color=color, fontsize=16, fontweight='bold', va='center', **font)
+    if axis == 'layer_tick':
+        ax.set_xticks(list(position_index.values()), [labels[x] for x in positions], rotation=90, fontsize=10)
+        fig.subplots_adjust(bottom=.22)
+    elif axis == 'layer':
+        ax.set_xticks(positions or sorted({p['x'] for row in curves for p in row['points']}))
     ax.set_xlim(*limits['x'])
     ax.set_ylim(*limits['y'])
     if curves:
         ax.legend(loc='upper right', frameon=False, prop={**font, 'size':16})
-    fig.subplots_adjust(left=.10, right=.97, bottom=.11, top=.91)
+    fig.subplots_adjust(left=.10, right=.97, bottom=.22 if axis == 'layer_tick' else .11, top=.91)
     return fig
 
 

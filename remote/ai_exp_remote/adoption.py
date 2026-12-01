@@ -19,7 +19,7 @@ def processes():
                 continue
             argv = (root / 'cmdline').read_bytes().decode().split('\0')[:-1]
             result[int(root.name)] = dict(pid=int(root.name), ppid=int(stat[1]),
-                start_ticks=stat[19], boot_id=boot, argv=argv,
+                start_ticks=stat[19], boot_id=boot, argv=argv, state=stat[0],
                 cwd=str((root / 'cwd').resolve()))
         except (OSError, ValueError, UnicodeError):
             continue

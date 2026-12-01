@@ -15,8 +15,21 @@ def test_real_validation_tokens_and_metrics(tmp_path):
     result = read_metrics(file)
     val = [r for r in result['records'] if r['metric'] == 'val_ppl']
     assert len(val) == 1 and val[0]['tokens'] == 100
-    assert result['parameter_count'] == 120000000
+    # 适配器/微调实验的 total_parameters 恒为骨干全量，表格与曲线应显示可训练参数量。
+    assert result['parameter_count'] == 119000000
     assert len(result['warnings']) == 2
+
+
+def test_parameter_count_prefers_trainable_and_falls_back(tmp_path):
+    both = tmp_path / 'both.jsonl'
+    both.write_text(json.dumps({'event':'start','total_parameters':1000,'trainable_parameters':25}))
+    assert read_metrics(both)['parameter_count'] == 25
+    only_total = tmp_path / 'total.jsonl'
+    only_total.write_text(json.dumps({'event':'start','total_parameters':1000}))
+    assert read_metrics(only_total)['parameter_count'] == 1000
+    legacy = tmp_path / 'legacy.jsonl'
+    legacy.write_text(json.dumps({'event':'start','parameter_count':7}))
+    assert read_metrics(legacy)['parameter_count'] == 7
 
 
 def test_resume_tail_and_metric_boundaries():

@@ -58,7 +58,7 @@ def freeze_cli(desktop=True):
     from ai_exp_app.remote_install import build_agent
     build_agent(assets/'agent.pyz')
     command=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--onedir','--name','ai-experiment',
-             '--paths',str(ROOT/'src'),'--collect-all','uvicorn','--collect-submodules','ai_exp_app',
+             '--paths',str(ROOT/'src'),'--paths',str(ROOT/'remote'),'--collect-all','uvicorn','--collect-submodules','ai_exp_app',
              '--hidden-import','matplotlib.backends.backend_agg','--add-data',str(ROOT/'web/dist')+os.pathsep+'web',
              '--add-data',str(assets)+os.pathsep+'native',
              '--add-data',str(assets/'agent.pyz')+os.pathsep+'.',

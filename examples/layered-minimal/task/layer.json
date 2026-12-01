@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layer": "task",
+  "id": "layered-minimal-task",
+  "name": "Layered Minimal Benchmark Protocol",
+  "requires": {
+    "assets": {
+      "data": {
+        "demo-data": {}
+      }
+    }
+  }
+}

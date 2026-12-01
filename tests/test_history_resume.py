@@ -26,7 +26,7 @@ def test_checkpoint_pin_rejects_new_version_and_keeps_independent_copy(tmp_path)
     assert not (tmp_path / 'rejected.pt').exists()
 
 
-def test_terminal_sync_copies_checkpoint_but_live_sync_does_not(tmp_path):
+def test_terminal_and_live_sync_leave_checkpoint_in_source(tmp_path):
     source = tmp_path / 'source'
     source.mkdir()
     (source / 'latest.pt').write_bytes(b'complete checkpoint')
@@ -37,7 +37,8 @@ def test_terminal_sync_copies_checkpoint_but_live_sync_does_not(tmp_path):
     assert 'latest.pt' not in record['files']
     record['status'] = 'paused'
     record.update(sync_history(record, cache))
-    assert (Path(record['cache_dir']) / 'latest.pt').read_bytes() == b'complete checkpoint'
+    assert not (Path(record['cache_dir']) / 'latest.pt').exists()
+    assert (source / 'latest.pt').read_bytes() == b'complete checkpoint'
     assert record['sync_status'] == 'synced'
 
 

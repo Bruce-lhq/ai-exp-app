@@ -4,6 +4,13 @@ import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandlerWithReply {
     let root = ProcessInfo.processInfo.environment["AI_EXP_DATA_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AI Experiment").path
+    var isLayered: Bool {
+        let fm = FileManager.default
+        let state = root + "/state"
+        return fm.fileExists(atPath: state + "/app.sqlite3") || fm.fileExists(atPath: state + "/config.local.json") || fm.fileExists(atPath: state + "/machines.json")
+    }
+    var stateRoot: String { isLayered ? root + "/state" : root }
+    var cacheRoot: String { isLayered ? root + "/cache/gpu_downloads" : root + "/gpu_downloads" }
     var window: NSWindow?
     var webView: WKWebView?
     var downloads = Set<WKDownload>()
@@ -57,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         var req = URLRequest(url: url)
         req.timeoutInterval = 3
         req.httpMethod = method
-        if let token = try? String(contentsOfFile: root + "/desktop-token", encoding: .utf8) {
+        if let token = try? String(contentsOfFile: stateRoot + "/desktop-token", encoding: .utf8) {
             req.setValue(token.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "X-Desktop-Token")
         }
         if method == "POST" {
@@ -76,14 +83,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func health() -> Bool {
         guard let data = request("/api/health"), let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        guard let identityData = FileManager.default.contents(atPath: root + "/service.json"),
+        guard let identityData = FileManager.default.contents(atPath: stateRoot + "/service.json"),
               let identity = try? JSONSerialization.jsonObject(with: identityData) as? [String: Any] else { return false }
         return value["app"] as? String == "ai-exp-app" && value["instance_id"] as? String == identity["instance_id"] as? String && identity["url"] as? String == origin && value["version"] as? String == Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
     }
 
     func stopOutdatedService() {
         guard let data = request("/api/health"), let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let identityData = FileManager.default.contents(atPath: root + "/service.json"),
+              let identityData = FileManager.default.contents(atPath: stateRoot + "/service.json"),
               let identity = try? JSONSerialization.jsonObject(with: identityData) as? [String: Any],
               value["app"] as? String == "ai-exp-app", identity["url"] as? String == origin,
               value["instance_id"] as? String == identity["instance_id"] as? String,
@@ -114,13 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 p.arguments = ["service", "run"]
                 var env = ProcessInfo.processInfo.environment
                 env["AI_EXP_DATA_DIR"] = self.root
-                env["AI_EXP_CACHE_ROOT"] = self.root + "/gpu_downloads"
+                env["AI_EXP_CACHE_ROOT"] = self.cacheRoot
                 env["AI_EXP_WEB_ROOT"] = Bundle.main.resourcePath! + "/web"
                 env["PATH"] = FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
                 p.environment = env
-                p.currentDirectoryURL = URL(fileURLWithPath: self.root)
-                try? FileManager.default.createDirectory(atPath: self.root, withIntermediateDirectories: true)
-                let log = self.root + "/service.log"
+                p.currentDirectoryURL = URL(fileURLWithPath: self.stateRoot)
+                try? FileManager.default.createDirectory(atPath: self.stateRoot, withIntermediateDirectories: true)
+                let log = self.stateRoot + "/service.log"
                 if !FileManager.default.fileExists(atPath: log) { FileManager.default.createFile(atPath: log, contents: nil) }
                 if let file = FileHandle(forWritingAtPath: log) {
                     file.seekToEndOfFile(); p.standardOutput = file; p.standardError = file
@@ -132,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
             guard self.health() else {
-                self.alert("本地服务尚未就绪", "请查看 " + self.root + "/service.log")
+                self.alert("本地服务尚未就绪", "请查看 " + self.stateRoot + "/service.log")
                 DispatchQueue.main.async { self.opening = false }
                 return
             }

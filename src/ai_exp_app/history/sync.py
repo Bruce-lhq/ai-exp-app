@@ -5,13 +5,12 @@ import hashlib
 import os
 import tempfile
 import threading
-import subprocess
-import time
 from pathlib import Path
 
 ALLOWED_FILES = {'args.json', 'model_config.json', 'metrics.jsonl', 'train.log', 'launch.log',
                  'final_ca_stats.json', 'final_ca_stats_eval.log', 'environment.json', 'run.json', 'meta.json',
-                 'parameter_annotations.json'}
+                 'parameter_annotations.json', 'metrics_history.jsonl', 'metrics_history.json', 'matrix.json'}
+MATRIX_FILE_LIMIT = 2 * 1024 * 1024
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -36,12 +35,12 @@ def replace_complete_file(target: Path, chunks) -> None:
             os.unlink(name)
 
 
-def local_manifest(path, checkpoint=False):
+def local_manifest(path):
     root = Path(path).resolve(strict=True)
     if not root.is_dir():
         raise ValueError('请选择实验目录')
     files = []
-    for name in sorted(ALLOWED_FILES | ({'latest.pt'} if checkpoint else set())):
+    for name in sorted(ALLOWED_FILES):
         file = root / name
         if file.is_file() and not file.is_symlink():
             stat = file.stat()
@@ -56,65 +55,15 @@ def rpc(alias, operation, payload):
                               'operation': operation, 'payload': payload})
 
 
-def download_checkpoint(source, entry, target, stop_event=None):
-    """One SSH stream, with an atomic local replacement; never buffer a GB in RAM."""
-    from ai_exp_app.transport.ssh import build_agent_argv
-    from ai_exp_app.config import local_settings
-    settings = local_settings()
-    script = "\n".join([
-        'from pathlib import Path', 'import sys, shutil',
-        'p=Path(' + repr(source['path']) + ')/"latest.pt"',
-        'assert not p.is_symlink()',
-        's=p.stat()',
-        'assert (s.st_size,s.st_mtime_ns)=='+repr((entry['size'],entry['mtime_ns'])),
-        'with p.open("rb") as f: shutil.copyfileobj(f,sys.stdout.buffer,1024*1024)',
-        's2=p.stat()', 'assert (s.st_ino,s.st_size,s.st_mtime_ns)==(s2.st_ino,s2.st_size,s2.st_mtime_ns)',
-    ])
-    argv = build_agent_argv(source.get('ssh_alias', 'gpu'), settings, ['-c', script])
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.checkpoint-', dir=target.parent)
-    try:
-        with os.fdopen(fd, 'wb') as output:
-            with subprocess.Popen(argv, stdout=output, stderr=subprocess.PIPE) as process:
-                deadline = time.monotonic() + 600
-                try:
-                    while True:
-                        if stop_event is not None and stop_event.is_set():
-                            raise OSError('应用退出，checkpoint 下载已取消')
-                        if time.monotonic() >= deadline:
-                            raise OSError('checkpoint 下载超时，将自动重试')
-                        try:
-                            process.communicate(timeout=1)
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.communicate(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.communicate()
-            output.flush()
-            os.fsync(output.fileno())
-        if process.returncode or Path(temporary).stat().st_size != entry['size']:
-            raise OSError('checkpoint 下载未完成或源文件变化，将自动重试')
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary): os.unlink(temporary)
-
-
-def sync_history(record, cache_root, include_checkpoint=True):
+def sync_history(record, cache_root):
     source = record['source']
     target = Path(record['cache_dir'])
     if not target.resolve().is_relative_to(Path(cache_root).resolve()):
         raise ValueError('缓存目录超出允许范围')
     with run_lock(record['id']):
-        checkpoint = record.get('status') in {'paused', 'stopped', 'completed', 'failed', 'external_exited'}
-        payload = {'path': source['path'], 'checkpoint': checkpoint}
+        payload = {'path': source['path'], 'checkpoint': False}
         if source['kind'] == 'local':
-            files = local_manifest(source['path'], checkpoint)
+            files = local_manifest(source['path'])
         else:
             cached = {}
             for entry in record.get('manifest', []):
@@ -134,21 +83,18 @@ def sync_history(record, cache_root, include_checkpoint=True):
                 bundle_snapshot = None
             files = bundle_snapshot['files'] if bundle_snapshot is not None else rpc(source.get('ssh_alias', 'gpu'), 'file_manifest', payload)['files']
         bundled = json.loads(gzip.decompress(base64.b64decode(bundle_snapshot['data']))) if source['kind'] == 'remote' and bundle_snapshot is not None else {}
-        copied = []
-        checkpoint_downloaded = False
-        checkpoint_entry = next((entry for entry in files if entry['name'] == 'latest.pt'), None)
+        copied, warnings = [], []
         previous = {f['name']: f for f in record.get('manifest', [])}
-        for entry in files:
+        for entry in sorted(files, key=lambda item: item['name'] == 'metrics_history.json'):
             name = entry['name']
-            if name not in ALLOWED_FILES and not (checkpoint and name == 'latest.pt'):
+            if name not in ALLOWED_FILES:
+                continue
+            if name == 'matrix.json' and entry['size'] > MATRIX_FILE_LIMIT:
+                warnings.append('matrix.json 超过 2 MiB，已跳过')
                 continue
             dest = target / name
             if dest.is_symlink():
                 raise ValueError('拒绝写入符号链接')
-            if name == 'latest.pt' and not include_checkpoint:
-                if (record.get('checkpoint_manifest') or previous.get(name)) == entry and dest.is_file() and dest.stat().st_size == entry['size']:
-                    copied.append(name)
-                continue
             if previous.get(name) == entry and dest.is_file() and dest.stat().st_size == entry['size'] and not (name == 'args.json' and record.get('parameter_overrides')):
                 copied.append(name)
                 continue
@@ -176,11 +122,6 @@ def sync_history(record, cache_root, include_checkpoint=True):
                     raise OSError('状态文件未完整读取')
                 json.loads(snapshot['content'])
                 replace_complete_file(dest, [snapshot['content'].encode('utf-8')])
-                copied.append(name)
-                continue
-            if name == 'latest.pt' and source['kind'] == 'remote':
-                download_checkpoint(source, entry, dest)
-                checkpoint_downloaded = True
                 copied.append(name)
                 continue
             if source['kind'] == 'local':
@@ -224,20 +165,12 @@ def sync_history(record, cache_root, include_checkpoint=True):
                               if key not in fields and isinstance(value, str)}}
             migrated = {'parameter_annotations': annotations, 'parameter_overrides': {}}
         if source['kind'] == 'local':
-            after = local_manifest(source['path'], checkpoint)
+            after = local_manifest(source['path'])
         else:
-            after = bundle_snapshot['after'] if bundle_snapshot is not None and not checkpoint_downloaded else rpc(source.get('ssh_alias', 'gpu'), 'file_manifest', payload)['files']
-        warnings = []
-        if checkpoint and checkpoint_entry is None:
-            warnings.append('没有 latest.pt，无法缓存 checkpoint 或严格续跑')
+            after = bundle_snapshot['after'] if bundle_snapshot is not None else rpc(source.get('ssh_alias', 'gpu'), 'file_manifest', payload)['files']
         if 'args.json' not in copied:
             warnings.append('缺少 args.json，超参数信息不可用')
         if 'metrics.jsonl' not in copied:
             warnings.append('缺少 metrics.jsonl，曲线不可用')
-        checkpoint_update = {}
-        if checkpoint:
-            checkpoint_update['checkpoint_sync_status'] = 'synced' if 'latest.pt' in copied else 'pending' if checkpoint_entry else 'missing'
-            if 'latest.pt' in copied:
-                checkpoint_update['checkpoint_manifest'] = checkpoint_entry
         return {'sync_status': 'synced' if after == files else 'pending', 'files': copied,
-                'warnings': warnings, 'sync_error': None, 'manifest': files, **checkpoint_update, **migrated}
+                'warnings': warnings, 'sync_error': None, 'manifest': files, **migrated}

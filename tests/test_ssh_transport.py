@@ -51,53 +51,6 @@ def test_rpc_uses_configured_python_utf8_and_platform_ssh(monkeypatch, tmp_path,
     assert '实验' in observed['options']['input']
 
 
-@pytest.mark.parametrize('platform,use_wrapper', [('win32', False), ('linux', True)])
-def test_checkpoint_stream_uses_configured_python_and_binary_io(monkeypatch, tmp_path, platform, use_wrapper):
-    import shlex
-    from pathlib import Path
-    from ai_exp_app.config import Config
-    from ai_exp_app.history import sync
-    wrapper = tmp_path / '.local' / 'bin' / 'ssh'
-    wrapper.parent.mkdir(parents=True)
-    wrapper.write_text('wrapper')
-    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    from ai_exp_app.transport import ssh
-    monkeypatch.setattr(ssh.sys, 'platform', platform)
-    config = Config.load(tmp_path / 'workspace')
-    config.save_local_settings({'remote_python': '/remote environment/python', 'remote_runs_root': '/srv/runs'})
-    monkeypatch.setenv('AI_EXP_CONFIG_FILE', str(config.config_file))
-    observed = {}
-    content = b'\x00\xffcheckpoint\x00'
-
-    class Process:
-        returncode = 0
-
-        def __init__(self, argv, **kwargs):
-            observed.update(argv=argv, options=kwargs)
-            kwargs['stdout'].write(content)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def communicate(self, **kwargs):
-            return None, b''
-
-        def poll(self):
-            return self.returncode
-
-    monkeypatch.setattr(sync.subprocess, 'Popen', Process)
-    target = tmp_path / 'download' / 'latest.pt'
-    sync.download_checkpoint({'path': '/srv/runs/example', 'ssh_alias': 'gpu'},
-                             {'size': len(content), 'mtime_ns': 123}, target)
-    assert target.read_bytes() == content
-    assert observed['argv'][0] == (str(wrapper) if use_wrapper else 'ssh')
-    command = shlex.split(observed['argv'][-1])
-    assert command[:2] == ['/remote environment/python', '-c']
-    assert "'/srv/runs/example'" in command[2]
-    assert 'encoding' not in observed['options'] and 'text' not in observed['options']
 
 
 def test_rpc_decodes_real_utf8_process_output_under_non_utf8_default(monkeypatch):
@@ -157,21 +110,6 @@ def test_local_rpc_uses_real_agent_protocol(tmp_path, monkeypatch):
     assert not (tmp_path / 'state').exists()  # Reading logs must not create another scheduler.
 
 
-def test_local_checkpoint_stream_preserves_bytes(tmp_path, monkeypatch):
-    import sys
-    from ai_exp_app.config import Config
-    from ai_exp_app.history.sync import download_checkpoint
-    config = Config.load(tmp_path / 'workspace')
-    config.save_local_settings({'connection_mode': 'local', 'remote_agent': str(tmp_path / 'agent.pyz'),
-                                'remote_python': sys.executable, 'remote_state_dir': str(tmp_path / 'state')})
-    monkeypatch.setenv('AI_EXP_CONFIG_FILE', str(config.config_file))
-    folder = tmp_path / 'source'; folder.mkdir()
-    origin = folder / 'latest.pt'; origin.write_bytes(b'\x00\xffcheckpoint')
-    stat = origin.stat()
-    target = tmp_path / 'cache' / 'latest.pt'
-    download_checkpoint({'path': str(folder), 'ssh_alias': 'gpu'},
-                        {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}, target)
-    assert target.read_bytes() == origin.read_bytes()
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='GPU agent state locking uses POSIX fcntl')
@@ -231,3 +169,71 @@ def test_web_api_monitors_existing_local_agent_without_replacing_queue(tmp_path,
         assert client.get('/api/runs').json()[0]['display_name'] == '原有实验'
         assert client.get('/api/queue').json()['runs'][0]['run_id'] == 'existing-run'
     assert (state_root / 'state.json').read_bytes() == before
+
+
+def test_keepalive_comes_from_config_not_override():
+    argv = build_ssh_argv('/test/ssh', 'gpu', '/tmp/agent.pyz')
+    assert not any('ServerAlive' in part for part in argv)
+    assert 'ConnectTimeout=12' in argv
+
+
+def test_gate_open_when_healthy_and_resets_on_success():
+    import time
+    from ai_exp_app.transport import ssh
+    ssh._gate_reset()
+    assert ssh._gate_enter(5)
+    ssh._gate_report(True)
+    t0 = time.monotonic()
+    assert ssh._gate_enter(5)
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_gate_backoff_ramp_budget_bail_and_cap(monkeypatch):
+    import time
+    from ai_exp_app.transport import ssh
+    monkeypatch.setattr(ssh, '_GATE_DELAY_START', 0.2)
+    monkeypatch.setattr(ssh, '_GATE_DELAY_CAP', 0.6)
+    ssh._gate_reset()
+    assert ssh._gate_enter(5)
+    ssh._gate_report(False)                       # 首败 → 3s
+    t0 = time.monotonic()
+    assert not ssh._gate_enter(0.1)               # 预算不足：放弃而不是傻等
+    assert time.monotonic() - t0 < 0.5
+    t0 = time.monotonic()
+    assert ssh._gate_enter(10)                    # 等到一个退避槽位
+    assert time.monotonic() - t0 >= 0.15
+    ssh._gate_report(False)                       # 0.2 → 0.4
+    assert ssh._gate_delay == 0.4
+    for _ in range(5):
+        assert ssh._gate_enter(40)
+        ssh._gate_report(False)                   # 倍增至封顶
+    assert ssh._gate_delay == 0.6                 # 封顶
+    ssh._gate_report(True)
+    assert ssh._gate_delay == 0 and ssh._gate_next_slot == 0
+
+
+def test_call_remote_failures_share_global_backoff(monkeypatch):
+    import subprocess
+    import time
+    from ai_exp_app.transport import ssh
+    monkeypatch.setattr(ssh, '_GATE_DELAY_START', 0.2)
+    monkeypatch.setattr(ssh, '_GATE_DELAY_CAP', 0.6)
+    ssh._gate_reset()
+    monkeypatch.setattr(ssh, 'local_settings', lambda: {
+        'remote_agent': '/tmp/agent.pyz', 'remote_python': 'python3', 'connection_mode': 'ssh'})
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(time.monotonic())
+        return subprocess.CompletedProcess(argv, 255, '', 'boom')
+
+    monkeypatch.setattr(ssh.subprocess, 'run', run)
+    request = {'version': 1, 'request_id': 'gate-test', 'operation': 'inspect'}
+    t0 = time.monotonic()
+    with pytest.raises(ssh.RemoteError) as exc:
+        ssh.call_remote('gpu', request)
+    assert exc.value.code == 'SSH_CONNECTION'
+    assert time.monotonic() - t0 >= 0.15          # 第二次尝试被闸门推迟一个退避档
+    assert len(calls) == 2
+    assert calls[1] - calls[0] >= 0.15
+    assert ssh._gate_delay == 0.4                 # 两次失败 → 0.2 → 0.4

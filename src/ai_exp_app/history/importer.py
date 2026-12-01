@@ -28,7 +28,7 @@ def enrich(record):
         if isinstance(value, list): return [safe(v) for v in value]
         return value
     record['content_revision'] = [(name, (root / name).stat().st_mtime_ns, (root / name).stat().st_size)
-                                  for name in ('args.json', 'metrics.jsonl', 'train.log') if (root / name).is_file()]
+                                  for name in ('args.json', 'metrics.jsonl', 'train.log', 'metrics_history.jsonl', 'metrics_history.json') if (root / name).is_file()]
     parameters = safe(parameters) if isinstance(parameters, dict) else {}
     record['original_parameters'] = parameters
     record['parameter_original_fields'] = sorted(parameter_fields(parameters))
@@ -75,21 +75,24 @@ def import_history(store, source, cache_root, name=None, run_id=None, synchroniz
             existing['visibility'] = 'visible'
             store.put('history', existing['id'], existing)
             if synchronize:
-                update = {**sync_history(existing, cache_root, include_checkpoint=False), 'sync_failures': 0, 'next_retry_at': 0}
+                update = {**sync_history(existing, cache_root), 'sync_failures': 0, 'next_retry_at': 0}
                 return save_cache_update(store, existing['id'], update)
             return enrich(existing)
     identity = run_id or str(uuid.uuid4())
     name = name or source_path.name
     cache_root = Path(cache_root).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
-    directory = export_basename(name, identity, {p.name for p in cache_root.iterdir()})
+    # Reserve immediately: pending imports have no downloaded files yet.
+    with store.lock:
+        directory = export_basename(name, identity, {p.name for p in cache_root.iterdir()})
+        (cache_root / directory).mkdir()
     record = {'id': identity, 'run_id': run_id, 'source': source, 'source_key': source_key,
               'name': name, 'display_name': name, 'visibility': visibility, 'notes': '', 'tags': [],
               'cache_dir': str(cache_root / directory), 'sync_status': 'pending', 'status': 'imported',
               'created_at': datetime.now(timezone.utc).isoformat()}
     try:
         if synchronize:
-            record.update(sync_history(record, cache_root, include_checkpoint=False))
+            record.update(sync_history(record, cache_root))
     except (OSError, ValueError, RuntimeError) as exc:
         if source['kind'] == 'local':
             raise ValueError(str(exc)) from exc

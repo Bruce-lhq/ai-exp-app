@@ -3,16 +3,33 @@ import json
 from pathlib import Path
 from .config import settings
 from .state import AgentError
+from .elastic import enabled as elastic_enabled
 
 def choose_gpus(count,available):
     if isinstance(count,bool) or not isinstance(count,int) or count<1:
         raise ValueError('GPU 卡数必须为正整数')
     ordered=sorted(set(available))
-    return ordered[:count] if len(ordered)>=count else None
+    if len(ordered)<count:
+        return None
+    # 优先返回一段**连续**的卡：多卡训练在 PCIe/NUMA 拓扑上更友好，
+    # 也避免出现 [4,7] 这种跨 socket 的组合。
+    pool=set(ordered)
+    for start in ordered:
+        block=list(range(start,start+count))
+        if all(gpu in pool for gpu in block):
+            return block
+    # 多卡任务严格要求连续卡：宁可等，也不给散卡（避免 [4,7] 这种跨 socket 组合）。
+    # 单卡任务不受影响，直接取第一张可用。
+    return ordered[:1] if count==1 else None
 
 def schedule_head(queue,available,paused):
-    if paused or not queue:return None
-    ids=choose_gpus(queue[0]['gpu_count'],available)
+    if paused or not queue or queue[0].get('edit'):return None
+    if elastic_enabled(queue[0]) and queue[0].get('requested_gpu_ids') is None:
+        ids = sorted(set(available))[:queue[0]['gpu_count']]
+        return dict(run_id=queue[0]['run_id'],gpu_ids=ids) if ids else None
+    requested = queue[0].get('requested_gpu_ids')
+    ids = (list(requested) if len(requested) == queue[0]['gpu_count'] and len(set(requested)) == len(requested)
+           and all(gpu in available for gpu in requested) else None) if requested is not None else choose_gpus(queue[0]['gpu_count'],available)
     return None if ids is None else dict(run_id=queue[0]['run_id'],gpu_ids=ids)
 
 def gpu_status():

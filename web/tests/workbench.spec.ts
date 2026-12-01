@@ -112,8 +112,8 @@ test('cached plots render without cloud loading or hidden project requests', asy
  await expect(page.getByRole('img', {name: 'val_ppl 实验曲线'})).toBeVisible();
  expect(projectRequests).toBe(0);
  const count = seriesRequests;
- await page.getByLabel('图标题', {exact: true}).fill('离线缓存图');
- await expect(page.getByLabel('图标题', {exact: true})).toHaveValue('离线缓存图');
+ await page.getByLabel('标题前缀', {exact: true}).fill('离线缓存图');
+ await expect(page.getByLabel('标题前缀', {exact: true})).toHaveValue('离线缓存图');
  expect(seriesRequests).toBe(count);
  expect(metricRequests).toBe(0);
  holdSeries = true;

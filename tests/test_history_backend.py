@@ -118,7 +118,8 @@ def test_running_experiment_automatically_becomes_visible_and_stays_same_history
     store.put('runs', run['id'], run)
     sync_once(store, cache)
     assert len(store.list('history')) == 1
-    assert store.get('history', run['id'])['checkpoint_sync_status'] == 'pending'
+    assert store.get('history', run['id'])['sync_status'] == 'synced'
+    assert not (Path(record['cache_dir']) / 'latest.pt').exists()
     client.patch('/api/history/' + run['id'], json={'visibility': 'archived'})
     sync_once(store, cache)
     assert store.get('history', run['id'])['visibility'] == 'archived'
@@ -457,3 +458,51 @@ def test_file_refresh_preserves_metadata_arriving_during_transfer(setup, monkeyp
     result = importer.import_history(store, source_info, cache, run_id='shared')
     assert result['name'] == 'cloud name' and result['notes'] == 'cloud edit'
     assert result['visibility'] == 'archived' and result['sync_status'] == 'synced'
+
+
+def test_pending_same_name_imports_reserve_distinct_cache_directories(setup):
+    store, cache, source, client = setup
+    a = import_history(store, {'kind': 'remote', 'path': '/runs/a'}, cache,
+                       'baseline', run_id='a', synchronize=False)
+    b = import_history(store, {'kind': 'remote', 'path': '/runs/b'}, cache,
+                       'baseline', run_id='b', synchronize=False)
+    assert a['cache_dir'] != b['cache_dir']
+    assert Path(a['cache_dir']).is_dir()
+    assert Path(b['cache_dir']).is_dir()
+
+
+def test_selected_export_is_one_zip_with_all_named_directories(setup):
+    import io, zipfile
+    store, cache, source, client = setup
+    first = client.post('/api/history/import', json={'source':'local','path':str(source),'name':'同名实验'}).json()
+    other = source.parent/'other';other.mkdir()
+    (other/'args.json').write_text('{"lr":0.002}')
+    (other/'train.log').write_text('second run log')
+    second = client.post('/api/history/import', json={'source':'local','path':str(other),'name':'同名实验'}).json()
+    response = client.get('/api/history/export', params=[('ids',first['id']),('ids',second['id']),('ids',first['id'])])
+    assert response.status_code == 200 and response.headers['content-type'] == 'application/zip'
+    assert 'experiments.zip' in response.headers['content-disposition']
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    manifests = [n for n in archive.namelist() if n.endswith('/export_manifest.json')]
+    assert len(manifests) == 2
+    roots = [n.split('/')[0] for n in manifests]
+    assert len(set(roots)) == 2 and all(n.startswith('同名实验') for n in roots)
+    entries = {json.loads(archive.read(n))['id']:n.split('/')[0] for n in manifests}
+    assert json.loads(archive.read(entries[first['id']]+'/args.json'))['lr'] == .001
+    assert json.loads(archive.read(entries[second['id']]+'/args.json'))['lr'] == .002
+    assert archive.read(entries[second['id']]+'/train.log') == b'second run log'
+    assert not any(n.endswith('latest.pt') for n in archive.namelist())
+    assert client.get('/api/history/export').status_code == 422
+    assert client.get('/api/history/export',params=[('ids',first['id']),('ids','missing')]).status_code == 404
+
+
+def test_history_listing_supplies_run_project_for_parameter_load(setup):
+    store,cache,source,client=setup
+    record=client.post('/api/history/import',json={'source':'local','path':str(source),'name':'cosine'}).json()
+    row=store.get('history',record['id']);row['source']={'kind':'remote','path':'/runs/cosine','ssh_alias':'gpu'}
+    store.put('history',row['id'],row)
+    store.put('projects','local-id',{'id':'local-id','name':'LoRA','remote_path':'/projects/LoRA'})
+    store.put('runs','run',{'id':'run','project_id':'other-device-id','project':{'path':'/projects/LoRA'},
+        'remote_path':'/runs/cosine','parameters':{'runtime':{'gpu_count':1}}})
+    actual=client.get('/api/history').json()[0]
+    assert actual['project_id']=='local-id' and actual['runtime']=={'gpu_count':1}

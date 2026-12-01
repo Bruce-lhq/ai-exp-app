@@ -1,6 +1,9 @@
 import json
 import math
+from contextlib import closing
 from .trajectory import effective_trajectory
+from ai_exp_remote.curves import DIAGNOSTIC_EVENTS, update_cosines
+from ai_exp_remote.metric_history import combined_attempts, has_metric_history, iter_metric_lines, metric_elapsed_reliable
 
 AXES = {'tokens', 'tokens_seen', 'total_tokens', 'global_tokens', 'step', 'global_step', 'elapsed_s', 'elapsed_seconds', 'time', 'timestamp', 'rank', 'epoch', 'optimizer_step', 'data_step'}
 
@@ -9,12 +12,13 @@ def ca_window_metrics(values):
     """Match plot_metric.py: mean of the per-layer/per-call window statistics."""
     result = {}
     for name, suffixes in {'R_min': ('Rmin', 'R_min'), 'R_mean': ('Rmean', 'R_mean'),
-                           'update_rms': ('update_rms',)}.items():
+                           'update_rms': ('update_rms',),
+                           'ca_update_rms': ('update_rms',)}.items():
         if name in values:
             continue
         direct = next((values[key] for key in suffixes if key in values), None)
         samples = [value for key, value in values.items()
-                   if key.startswith('ca/') and key.rsplit('/', 1)[-1] in suffixes
+                   if key.startswith('ca/') and '/S' not in key and key.rsplit('/', 1)[-1] in suffixes
                    and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)]
         if isinstance(direct, (int, float)) and not isinstance(direct, bool) and math.isfinite(direct):
             result[name] = direct
@@ -26,11 +30,16 @@ def ca_window_metrics(values):
 def read_metrics(path, run_id='', attempts=None):
     records, warnings, metadata = [], [], {}
     parameter_count = None
-    if not path.exists():
+    merged = has_metric_history(path.parent)
+    elapsed_reliable = metric_elapsed_reliable(attempts)
+    raw_attempts = attempts or []
+    attempts = combined_attempts(path.parent, raw_attempts)
+    if not path.exists() and not merged:
         return {'records': [], 'warnings': ['缺少 metrics.jsonl'], 'metadata': {}, 'parameter_count': None}
     current_attempt = None
     boundaries = {a['source_index']: a['id'] for a in attempts or [] if isinstance(a.get('source_index'), int)}
-    with path.open(encoding='utf-8', errors='replace') as stream:
+    stream_context = closing(iter_metric_lines(path.parent, raw_attempts, path.name))
+    with stream_context as stream:
         for index, line in enumerate(stream):
             if index in boundaries:
                 current_attempt = boundaries[index]
@@ -43,16 +52,20 @@ def read_metrics(path, run_id='', attempts=None):
                 continue
             event = str(item.get('event', item.get('type', ''))).lower()
             current_attempt = item.get('attempt_id', current_attempt)
-            for key in ('parameter_count', 'num_parameters', 'num_params', 'total_params', 'n_params', 'total_parameters', 'trainable_parameters'):
+            # 适配器实验（LoRA/CA/EVA/PiSSA）的 total_parameters 恒为骨干全量、不随实验变化，
+            # 真正有意义的可变量是可训练参数量；优先取它，缺失时回退到全量。
+            for key in ('trainable_parameters', 'total_parameters', 'parameter_count', 'num_parameters', 'num_params', 'total_params', 'n_params'):
                 if isinstance(item.get(key), (int, float)):
-                    count = item.get('total_parameters', item[key])
+                    count = item[key]
                     if math.isfinite(count) and count >= 0:
                         parameter_count = count
+                        break
             values = dict(item)
             if isinstance(item.get('metrics'), dict):
                 values.update(item['metrics'])
-            if event in {'train', 'training'}:
+            if event in DIAGNOSTIC_EVENTS:
                 values.update(ca_window_metrics(values))
+                values.update(update_cosines(values))
             for key, value in values.items():
                 if key in AXES or key in {'parameter_count', 'num_parameters', 'num_params', 'total_params', 'n_params', 'total_parameters', 'trainable_parameters'} or isinstance(value, bool) or not isinstance(value, (int, float)):
                     continue
@@ -73,7 +86,7 @@ def read_metrics(path, run_id='', attempts=None):
                 records.append({'run_id': run_id, 'attempt_id': current_attempt, 'source_index': index,
                     'metric': metric, 'value': value, 'tokens': tokens, 'step': step, 'elapsed_s': elapsed, 'event': event})
                 metadata[metric] = {'name': metric, 'unit': None, 'event': event}
-    if len(attempts or []) > 1:
+    if not elapsed_reliable:
         for record in records:
             record['elapsed_s'] = None
         warnings.append('续跑实验缺少可靠的累计有效耗时映射，耗时轴不可用')

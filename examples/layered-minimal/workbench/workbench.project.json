@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "command": ["{python}", "code/train.py", "--env-file", "{env_file}", "--output", "{run_dir}"],
+  "parameters": [
+    {"name": "steps", "type": "integer", "default": 4, "flag": "--steps"}
+  ],
+  "environment": {"PYTHONUNBUFFERED": "1"}
+}

@@ -12,6 +12,13 @@ web/playwright-report/
 dist/
 .DS_Store
 config.local.json
+machines.json
+matrix-sources.json
+workbench-mode.json
+auto-heal.json
+skills/*/SKILL.local.md
+skills/*/references/local-*.md
+skills/*/references/local-*.json
 docs/superpowers/
 docs/validation/
 *.tsbuildinfo
@@ -19,3 +26,5 @@ docs/validation/
 *.app/
 *.bundle
 outputs/
+test-results/
+work/

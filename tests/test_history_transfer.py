@@ -86,25 +86,3 @@ def test_old_agent_fallback_still_reads_coherent_status(tmp_path, monkeypatch):
               'status': 'running', 'cache_dir': str(cache / 'live')}
     assert sync.sync_history(record, cache)['sync_status'] == 'synced'
     assert json.loads((cache / 'live' / 'run.json').read_text()) == {'tick': 1}
-
-
-def test_checkpoint_remains_streamed_separately(tmp_path, monkeypatch):
-    origin = tmp_path / 'source'; origin.mkdir()
-    (origin / 'args.json').write_text('{}')
-    (origin / 'metrics.jsonl').write_text('first\n')
-    (origin / 'latest.pt').write_bytes(b'checkpoint')
-    monkeypatch.setattr(sync, 'rpc', lambda alias, operation, payload:
-                        files.file_manifest(payload) if operation == 'file_manifest' else files.sync_files(payload))
-    downloaded = []
-    def checkpoint(source, entry, target):
-        downloaded.append(entry)
-        target.write_bytes((origin / 'latest.pt').read_bytes())
-    monkeypatch.setattr(sync, 'download_checkpoint', checkpoint)
-    cache = tmp_path / 'cache'
-    record = {'id': 'done', 'source': {'kind': 'remote', 'path': str(origin)},
-              'status': 'paused', 'cache_dir': str(cache / 'done')}
-    record.update(sync.sync_history(record, cache))
-    assert len(downloaded) == 1
-    assert 'latest.pt' in record['files']
-    record.update(sync.sync_history(record, cache))
-    assert len(downloaded) == 1

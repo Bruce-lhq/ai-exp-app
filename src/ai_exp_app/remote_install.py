@@ -8,6 +8,7 @@ import subprocess
 import sys
 import zipfile
 from .config import Config
+from .transport.ssh import ssh_prefix
 
 
 def build_agent(output):
@@ -26,10 +27,20 @@ def build_agent(output):
             'import sys',
             "if len(sys.argv)<2 or sys.argv[1]=='rpc':",
             '    from ai_exp_remote.rpc import main; main()',
+            "elif sys.argv[1]=='rpc-stream':",
+            '    from ai_exp_remote.rpc import stream_main; stream_main()',
             "elif sys.argv[1]=='daemon':",
             '    from ai_exp_remote.runtime import daemon; daemon(sys.argv[2])',
             "elif sys.argv[1]=='attempt':",
             '    from ai_exp_remote.runner import execute_attempt; execute_attempt(sys.argv[2])',
+            "elif sys.argv[1]=='same-gpu-eval':",
+            '    from ai_exp_remote.same_gpu_eval_entry import main; main(sys.argv[2])',
+            "elif sys.argv[1]=='task':",
+            '    from ai_exp_remote.tasks import main; main()',
+            "elif sys.argv[1]=='run-wait':",
+            '    from ai_exp_remote.run_wait import main; main()',
+            "elif sys.argv[1]=='task-supervise':",
+            '    from ai_exp_remote.tasks import supervise; supervise(sys.argv[2])',
             "else: raise SystemExit('Unknown command')", '',
         ]))
         for path in sorted(package.rglob('*.py')):
@@ -45,8 +56,6 @@ def install_agent(config=None, read_only=False):
     root = local['remote_root']
     output = build_agent(config.data_dir / 'agent.pyz')
     digest = hashlib.sha256(output.read_bytes()).hexdigest()[:16]
-    wrapper = Path.home() / '.local/bin/ssh'
-    ssh = str(wrapper) if wrapper.is_file() and sys.platform != 'win32' else 'ssh'
     settings = {**local, 'remote_state_dir': local['remote_state_dir'] or root + '/state'}
     install = '\n'.join([
         'import io, os, sys, zipfile, hashlib, json',
@@ -69,7 +78,7 @@ def install_agent(config=None, read_only=False):
     ])
     command = shlex.quote(local['remote_python']) + ' -c ' + shlex.quote(install)
     try:
-        subprocess.run([ssh, local['ssh_alias'], '-o', 'ConnectTimeout=12', command],
+        subprocess.run(ssh_prefix(local, 12) + [command],
                        input=output.read_bytes(), capture_output=True, timeout=60, check=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError('Installation failed; retry without changing training state: ' + exc.stderr.decode(errors='replace')) from exc

@@ -76,3 +76,4 @@ def test_append_snapshot_reads_original_prefix_but_rejects_replacement(tmp_path)
     request.update(inode=item['inode'], snapshot_size=item['size'])
     f.write_bytes(b'x')
     with pytest.raises(AgentError): read_file_chunk(request)
+

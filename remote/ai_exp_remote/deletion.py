@@ -8,7 +8,16 @@ import time
 from .state import AgentError
 from .config import settings
 
-ACTIVE = {'queued', 'starting', 'running', 'stopping'}
+ACTIVE = {'queued', 'starting', 'running', 'external_running', 'stopping'}
+
+
+def live_run_paths():
+    if not Path('/proc').is_dir():
+        return []
+    from .adoption import processes, run_path
+    return [(Path(row['cwd']) / value).resolve()
+            for row in processes().values()
+            for value in [run_path(row['argv'])] if value]
 
 
 def inspect(path, state):
@@ -28,6 +37,9 @@ def inspect(path, state):
         raise AgentError('DELETE_SCOPE', '只能删除已登记实验或实验根目录中的输出目录')
     if any(target == root or root.is_relative_to(target) for root in roots):
         raise AgentError('DELETE_SCOPE', '不能删除实验根目录或其父目录')
+    for output in live_run_paths():
+        if target == output or target.is_relative_to(output) or output.is_relative_to(target):
+            raise AgentError('DELETE_ACTIVE', '目标涉及正在运行的实验进程')
     for run in runs:
         output = Path(run.get('remote_path', '/nonexistent')).resolve()
         if run.get('status') in ACTIVE and (target == output or target.is_relative_to(output) or output.is_relative_to(target)):

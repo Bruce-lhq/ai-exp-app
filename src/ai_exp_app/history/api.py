@@ -7,16 +7,24 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from ..config import local_settings
 from .importer import enrich, import_history, save_cache_update
 from .paths import export_basename
 from .sync import ALLOWED_FILES, run_lock, rpc, sync_history
+from .repository import history_key, ordered_history
 
 
 def create_router(store, cache_root: Path):
     router = APIRouter()
     cache_root = Path(cache_root).resolve()
+    from .storage import StorageMonitor
+    storage = StorageMonitor(store)
+
+    @router.get('/api/history/storage')
+    def storage_usage(refresh: bool = False):
+        return storage.read(refresh)
 
     def get(identity):
         record = store.get('history', identity)
@@ -25,15 +33,45 @@ def create_router(store, cache_root: Path):
         return record
 
     @router.get('/api/history')
-    def listing():
-        return [enrich(r) for r in store.list('history') if r.get('visibility') not in {'removed', 'tracking'}]
+    def listing(include_removed: bool = False):
+        projects = store.list('projects')
+        runs = store.list('runs')
+        result = []
+        records = ordered_history(store)
+        if include_removed:
+            records += [row for row in store.list('history') if row.get('visibility') in {'removed', 'tracking'}]
+        for record in records:
+            row = enrich(record)
+            run = next((r for r in runs if r['id'] == row.get('run_id') or
+                        (r.get('remote_path') and r['remote_path'].rstrip('/') == row.get('source', {}).get('path', '').rstrip('/')
+                         and r.get('ssh_alias', 'gpu') == row.get('source', {}).get('ssh_alias', 'gpu'))), {})
+            project = next((p for p in projects if p['id'] == run.get('project_id') or
+                            (run.get('project', {}).get('path') and p.get('remote_path') == run['project']['path'])), None)
+            if project:
+                row = {**row, 'project_id': project['id'], 'runtime': run.get('parameters', {}).get('runtime', {'gpu_count': 1})}
+            result.append(row)
+        return result
+
+    @router.post('/api/history/order')
+    def reorder(body: dict):
+        with store.lock:
+            current = ordered_history(store)
+            ids = body.get('ids')
+            if (not isinstance(ids, list) or any(not isinstance(i, str) for i in ids)
+                    or len(ids) != len(set(ids)) or set(ids) != {r['id'] for r in current}):
+                raise HTTPException(409, '历史列表已变化，请刷新后重新排序')
+            by_id = {r['id']: r for r in current}
+            keys = [history_key(by_id[i]) for i in ids]
+            saved = store.get('preferences', 'history_order') or {'keys': []}
+            store.put('preferences', 'history_order', {'keys': keys + [k for k in saved['keys'] if k not in set(keys)]})
+            return {'ids': ids}
 
     @router.post('/api/history/import')
     @router.post('/api/history')
     def importing(body: dict):
         source = body.get('source')
         if not isinstance(source, dict):
-            source = {'kind': source or 'local', 'path': body.get('path', ''), 'ssh_alias': body.get('alias', 'gpu')}
+            source = {'kind': source or 'local', 'path': body.get('path', ''), 'ssh_alias': body.get('alias') or local_settings(store)['ssh_alias']}
         try:
             return import_history(store, source, cache_root, body.get('name'))
         except (ValueError, OSError) as exc:
@@ -70,6 +108,40 @@ def create_router(store, cache_root: Path):
             imported = list(map(pull, runs))
         return {'count': len(imported), 'items': imported}
 
+    @router.post('/api/history/{identity}/attach-metrics')
+    def attach_metrics(identity: str, body: dict):
+        from contextlib import ExitStack
+        from ai_exp_app.projects.api import remote
+        source_id = body.get('source_id')
+        if not isinstance(source_id, str) or not source_id or source_id == identity:
+            raise HTTPException(422, '请选择不同的原实验和续跑实验')
+        with ExitStack() as stack:
+            for key in sorted((source_id, identity)):
+                stack.enter_context(run_lock(key))
+            source, target = get(source_id), get(identity)
+            records = (source, target)
+            if any(r.get('source', {}).get('kind') != 'remote' or r.get('remote_deleted') for r in records):
+                raise HTTPException(422, '指标接续需要两个仍存在的云端实验')
+            alias = source['source'].get('ssh_alias', 'gpu')
+            if target['source'].get('ssh_alias', 'gpu') != alias:
+                raise HTTPException(422, '指标接续的实验必须位于同一云端')
+            run_ids = []
+            for record in records:
+                run = store.get('runs', record.get('run_id') or record['id'])
+                if (not run or run.get('remote_path', '').rstrip('/') != record['source']['path'].rstrip('/')
+                        or run.get('ssh_alias', 'gpu') != alias):
+                    raise HTTPException(409, '实验来源与受管理的运行记录不一致')
+                run_ids.append(run.get('run_id') or run['id'])
+            result = remote(alias, 'attach_metric_history', {
+                'source_run_id': run_ids[0], 'target_run_id': run_ids[1]
+            }, body.get('request_id'))
+            try:
+                updated = save_cache_update(store, identity, sync_history(target, cache_root))
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(502, '云端指标已接续，本地同步未完成；可用相同来源重试：' + str(exc)) from exc
+            return {**result, 'target_history_id': identity, 'sync_status': updated['sync_status']}
+
+
     @router.post('/api/history/{identity}/resume-editor')
     def resume_editor(identity: str):
         from ai_exp_app.projects.api import project_payload, remote
@@ -80,6 +152,10 @@ def create_router(store, cache_root: Path):
         run = next((r for r in store.list('runs') if r.get('remote_path') == source['path']), {})
         candidates = [p for p in store.list('projects') if p.get('ssh_alias', 'gpu') == source.get('ssh_alias', 'gpu')]
         project = next((p for p in candidates if p['id'] == run.get('project_id')), None)
+        if project is None:
+            execution = run.get('project') or {}
+            path = execution.get('path') or execution.get('remote_path')
+            project = next((p for p in candidates if path and p.get('remote_path', '').rstrip('/') == path.rstrip('/')), None)
         if project is None:
             default = (store.get('preferences', 'workspace') or {}).get('default_project_id')
             project = next((p for p in candidates if p['id'] == default or p.get('is_default')), candidates[0] if candidates else None)
@@ -105,10 +181,21 @@ def create_router(store, cache_root: Path):
             with run_lock(candidate['id']):
                 record = get(candidate['id'])
                 try:
-                    save_cache_update(store, record['id'], sync_history(record, cache_root, include_checkpoint=False))
+                    save_cache_update(store, record['id'], sync_history(record, cache_root))
                 except (OSError, ValueError, RuntimeError) as exc:
                     warnings.append(f"{record['name']}：{exc}")
         return {'warnings': warnings}
+
+    @router.post('/api/history/{identity}/sync')
+    def refresh_one(identity: str):
+        with run_lock(identity):
+            record = get(identity)
+            if record.get('remote_deleted'):
+                raise HTTPException(409, '远端来源已删除，仍可查看本地缓存')
+            try:
+                return save_cache_update(store, identity, sync_history(record, cache_root))
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(422, str(exc)) from exc
 
     @router.patch('/api/history/{identity}')
     def update(identity: str, body: dict):
@@ -121,6 +208,10 @@ def create_router(store, cache_root: Path):
                     raise HTTPException(409, '缓存路径异常')
                 try:
                     occupied = {p.name for p in cache_root.iterdir() if p != old}
+                    # Removed records retain their cache path as a deletion tombstone.
+                    occupied.update(Path(r['cache_dir']).name for r in store.list('history')
+                                    if r['id'] != identity and r.get('cache_dir')
+                                    and Path(r['cache_dir']).parent == cache_root)
                     new = cache_root / export_basename(name, identity, occupied)
                     if old.exists() and old != new:
                         old.rename(new)
@@ -162,31 +253,52 @@ def create_router(store, cache_root: Path):
             record['visibility'] = 'removed'
             return store.put('history', identity, record)
 
+    def export_records(identities):
+        identities = list(dict.fromkeys(identities))
+        for identity in identities:
+            get(identity)
+        data = io.BytesIO()
+        occupied = set()
+        with zipfile.ZipFile(data, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for identity in identities:
+                with run_lock(identity):
+                    record = get(identity)
+                    root = Path(record['cache_dir'])
+                    if not root.resolve().is_relative_to(cache_root):
+                        raise HTTPException(409, '缓存路径异常')
+                    name = export_basename(record['name'], identity, occupied)
+                    occupied.add(name)
+                    write_export(archive, root, name, identity, record)
+        from urllib.parse import quote
+        filename = name if len(identities) == 1 else 'experiments'
+        return Response(data.getvalue(), media_type='application/zip', headers={
+            'Content-Disposition': "attachment; filename*=UTF-8''" + quote(filename + '.zip')})
+
+    def write_export(archive, root, name, identity, record):
+        actual = []
+        for file in sorted(root.iterdir()) if root.exists() else []:
+            if file.name in ALLOWED_FILES and file.name != 'parameter_annotations.json' and file.is_file() and not file.is_symlink():
+                archive.write(file, f'{name}/{file.name}')
+                actual.append(file.name)
+        if record.get('parameter_annotations'):
+            archive.writestr(f'{name}/parameter_annotations.json', json.dumps(record['parameter_annotations'], ensure_ascii=False, indent=2))
+            if 'parameter_annotations.json' not in actual:
+                actual.append('parameter_annotations.json')
+        archive.writestr(f'{name}/export_manifest.json', json.dumps({
+            'id': identity, 'name': record['name'], 'status': record['status'],
+            'sync_status': record['sync_status'], 'files': actual, 'exported_at': time.time()}, ensure_ascii=False))
+
+    @router.get('/api/history/export')
+    def export_selected(ids: list[str] = Query(..., min_length=1)):
+        return export_records(ids)
+
     @router.get('/api/history/{identity}/export')
     def export(identity: str):
-        with run_lock(identity):
-            record = get(identity)
-            root = Path(record['cache_dir'])
-            if not root.resolve().is_relative_to(cache_root):
-                raise HTTPException(409, '缓存路径异常')
-            name = export_basename(record['name'], identity, set())
-            data = io.BytesIO()
-            actual = []
-            with zipfile.ZipFile(data, 'w', zipfile.ZIP_DEFLATED) as archive:
-                for file in sorted(root.iterdir()) if root.exists() else []:
-                    if file.name in ALLOWED_FILES and file.name != 'parameter_annotations.json' and file.is_file() and not file.is_symlink():
-                        archive.write(file, f'{name}/{file.name}')
-                        actual.append(file.name)
-                if record.get('parameter_annotations'):
-                    archive.writestr(f'{name}/parameter_annotations.json', json.dumps(record['parameter_annotations'], ensure_ascii=False, indent=2))
-                    if 'parameter_annotations.json' not in actual:
-                        actual.append('parameter_annotations.json')
-                archive.writestr(f'{name}/export_manifest.json', json.dumps({
-                    'id': identity, 'name': record['name'], 'status': record['status'],
-                    'sync_status': record['sync_status'], 'files': actual, 'exported_at': time.time()}, ensure_ascii=False))
-            from urllib.parse import quote
-            return Response(data.getvalue(), media_type='application/zip', headers={
-                'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name + '.zip')})
+        return export_records([identity])
+
+    @router.get('/api/history/{identity}')
+    def show(identity: str):
+        return enrich(get(identity))
 
     def fingerprint(record):
         root = Path(record['cache_dir'])
@@ -207,7 +319,7 @@ def create_router(store, cache_root: Path):
     def preview(identity: str, body: dict):
         record = get(identity)
         run = store.get('runs', record.get('run_id') or identity)
-        if (run or record).get('status') in {'running', 'stopping', 'queued', 'starting'}:
+        if (run or record).get('status') in {'running', 'external_running', 'stopping', 'queued', 'starting'}:
             raise HTTPException(409, '运行或排队中的实验不能永久删除')
         scope = body.get('scope', 'local')
         if scope not in {'local', 'remote', 'both'}:
@@ -215,14 +327,12 @@ def create_router(store, cache_root: Path):
         remote_preview = None
         if scope in {'remote', 'both'}:
             source = record['source']
-            if source['kind'] != 'remote':
+            if source['kind'] != 'remote' or record.get('remote_deleted'):
                 raise HTTPException(422, '此实验没有远端来源')
             try:
-                record = save_cache_update(store, identity, sync_history(record, cache_root, include_checkpoint=False))
+                record = save_cache_update(store, identity, sync_history(record, cache_root))
                 if record['sync_status'] != 'synced':
                     raise HTTPException(409, '最终记录尚未同步，请稍后重试')
-                if record.get('checkpoint_sync_status') == 'pending':
-                    raise HTTPException(409, 'checkpoint 正在后台同步，完成后才能删除远端文件')
                 remote_preview = rpc(source.get('ssh_alias', 'gpu'), 'delete_preview', {'path': source['path']})
             except (RuntimeError, OSError, ValueError) as exc:
                 raise HTTPException(409, str(exc)) from exc
@@ -243,7 +353,7 @@ def create_router(store, cache_root: Path):
                 raise HTTPException(409, '删除确认已失效，请重新预览')
             record = get(identity)
             run = store.get('runs', record.get('run_id') or identity)
-            if (run or record).get('status') in {'running', 'stopping', 'queued', 'starting'}:
+            if (run or record).get('status') in {'running', 'external_running', 'stopping', 'queued', 'starting'}:
                 raise HTTPException(409, '实验仍在运行或排队')
             path, files = fingerprint(record)
             if path != saved['path'] or json.dumps(files) != json.dumps(saved['files']):

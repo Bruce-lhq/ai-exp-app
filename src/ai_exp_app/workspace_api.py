@@ -1,5 +1,7 @@
 """Cross-device metadata exchange through the user's existing SSH connection."""
 import asyncio
+import base64
+import gzip
 import json
 import sqlite3
 import subprocess
@@ -9,17 +11,23 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException
 
 from .history.paths import export_basename
-from .transport.ssh import build_agent_argv
+from .transport.ssh import build_agent_argv, _gate_enter, _gate_report
 from .workspace_sync import SyncEngine
 
 # Constant remote code: user data travels on stdin, never as executable text.
-_FORWARD = '''import sys,json,http.cookiejar,urllib.request
+_FORWARD = '''import sys,json,base64,gzip,http.cookiejar,urllib.request
 value=json.load(sys.stdin)
 base="http://127.0.0.1:"+str(value["port"])
 client=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 client.open(base+"/",timeout=10).close()
 request=urllib.request.Request(base+"/api/workspace-sync/exchange",data=json.dumps(value["request"]).encode(),headers={"Content-Type":"application/json","Origin":base})
-with client.open(request,timeout=20) as result: sys.stdout.write(result.read().decode())
+with client.open(request,timeout=20) as result: raw=result.read()
+output=raw
+if len(raw)>=4096:
+    encoded=base64.b64encode(gzip.compress(raw,compresslevel=3)).decode("ascii")
+    wrapped=json.dumps({"result_encoding":"gzip+base64","result":encoded},separators=(",",":")).encode()
+    if len(wrapped)<len(raw): output=wrapped
+sys.stdout.write(output.decode("utf-8"))
 '''
 
 
@@ -67,12 +75,25 @@ class WorkspaceSync:
 
     def forward(self, request):
         settings = self.config.local_settings
-        response = subprocess.run(build_agent_argv(settings['ssh_alias'], settings, ['-c', _FORWARD]),
-                                  input=json.dumps({'port': int(settings['workspace_sync_port']), 'request': request}),
-                                  text=True, encoding='utf-8', capture_output=True, timeout=40)
+        local = settings.get('connection_mode', 'ssh') == 'local'
+        if not local and not _gate_enter(40):
+            raise RuntimeError('连接退避中；本地修改会保留，恢复连接后重试')
+        try:
+            response = subprocess.run(build_agent_argv(settings['ssh_alias'], settings, ['-c', _FORWARD]),
+                                      input=json.dumps({'port': int(settings['workspace_sync_port']), 'request': request}),
+                                      text=True, encoding='utf-8', capture_output=True, timeout=40)
+        except subprocess.TimeoutExpired:
+            if not local:
+                _gate_report(False)
+            raise
+        if not local:
+            _gate_report(response.returncode == 0)
         if response.returncode:
             raise RuntimeError('无法连接云端同步中心；本地修改会保留，恢复连接后重试')
-        return json.loads(response.stdout)
+        value = json.loads(response.stdout)
+        if value.get('result_encoding') == 'gzip+base64':
+            return json.loads(gzip.decompress(base64.b64decode(value['result'], validate=True)))
+        return value
 
     def refresh(self):
         if not self.lock.acquire(blocking=False):

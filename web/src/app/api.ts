@@ -1,3 +1,7 @@
+import type { ProgressTiming } from "../features/monitor/eta";
+
+import { machinePath } from "./machine";
+export { machinePath } from "./machine";
 let sessionRenewal: Promise<void> | undefined;
 async function renewSession() {
   if (!sessionRenewal) {
@@ -15,7 +19,7 @@ export async function api<T = any>(
   path: string,
   body?: unknown,
   method?: string,
-  options: { background?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { background?: boolean; signal?: AbortSignal; timeoutMs?: number; machine?: string } = {},
 ): Promise<T> {
   const requestMethod = method || (body === undefined ? "GET" : "POST");
   const payload = body === undefined && requestMethod !== "GET" ? {} : body;
@@ -39,7 +43,7 @@ export async function api<T = any>(
   loading(1);
   let response: Response;
   try {
-    const request = () => fetch(path, {
+    const request = () => fetch(options.machine === undefined ? machinePath(path) : options.machine ? "/api/machines/" + encodeURIComponent(options.machine) + path : path, {
       method: requestMethod,
       credentials: "same-origin",
       signal: controller.signal,
@@ -66,7 +70,7 @@ export async function api<T = any>(
       } catch {
         message = response.statusText;
       }
-      throw new Error(message || `请求失败 (${response.status})`);
+      throw Object.assign(new Error(message || `请求失败 (${response.status})`), { status: response.status });
     }
     if (response.status === 204) return undefined as T;
     return await response.json();
@@ -110,13 +114,21 @@ export type Field = {
   required?: boolean;
   nullable?: boolean;
   choices?: any[];
+  visible_when?: { field: string; values: unknown[] };
+  value_aliases?: { from: any; to: any; resume_to?: any }[];
+  layerwise?: { length_field: string; attractor_count_field?: string; element_type: string; allow_inf?: boolean; discriminator?: string; length_defaults?: Record<string, number>; backbones?: string[] };
+  aliases?: (string | { key: string; nonzero_precedence?: boolean; backbones?: string[] })[];
+  choices_when?: { field: string; cases: Record<string, any[]>; allow_on_resume?: boolean };
+  multi_select?: { options: string[]; single?: { field: string; value: string; label: string } };
   help?: string;
   group?: string;
-  constraints?: { min?: number; max?: number };
+  constraints?: { min?: number; max?: number; exclusive_min?: number };
 };
 export type Run = {
   id: string;
   run_id?: string;
+  remote_path?: string;
+  ssh_alias?: string;
   display_name: string;
   status: string;
   parameters?: Parameters;
@@ -128,7 +140,10 @@ export type Run = {
   notes?: string;
   progress?: string;
   remaining?: string;
+  attempt_started_at?: number;
+  progress_timing?: ProgressTiming | null;
   queue_name?: string;
   external?: boolean;
   adopted?: boolean;
+  edit?: { owner: string; token: string; revision: number };
 };

@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LOCAL_DEFAULTS = {
     'connection_mode': 'ssh',
     'ssh_alias': 'gpu',
+    'ssh_config_file': '',
     'remote_agent': '.local/share/ai-exp-app/agent.pyz',
     'remote_root': '.local/share/ai-exp-app',
     'remote_state_dir': '',
@@ -18,6 +19,7 @@ LOCAL_DEFAULTS = {
     'remote_data_root': '',
     'remote_projects_root': '/',
     'remote_groups_root': '',
+    'remote_tasks_root': '',
     'remote_import_root': '/',
     'local_import_root': '~/gpu_downloads/',
     'workspace_sync_mode': 'off',
@@ -72,11 +74,14 @@ class Config:
 
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', document['ssh_alias']) or document['ssh_alias'].startswith('-'):
             raise ValueError('SSH 别名无效')
+        if document['ssh_config_file']:
+            if '\n' in document['ssh_config_file'] or not Path(document['ssh_config_file']).is_absolute():
+                raise ValueError('ssh_config_file 必须为本机绝对路径且不能包含换行')
         if any('\n' in document[key] for key in ('remote_agent', 'remote_python', 'remote_root')):
             raise ValueError('远端命令和路径不能包含换行')
         if document['remote_runs_root'] == '/':
             raise ValueError('实验根目录必须为专用目录，不能是 /')
-        for key in ('remote_runs_root', 'remote_data_root', 'remote_projects_root', 'remote_import_root', 'remote_state_dir', 'remote_groups_root', 'remote_gpu_probe'):
+        for key in ('remote_runs_root', 'remote_data_root', 'remote_projects_root', 'remote_import_root', 'remote_state_dir', 'remote_groups_root', 'remote_tasks_root', 'remote_gpu_probe'):
             if document[key] and not (document[key].startswith('/') or (
                     document['connection_mode'] == 'local' and Path(document[key]).is_absolute())):
                 raise ValueError(key + ' 必须为远端绝对目录')
@@ -87,23 +92,137 @@ class Config:
         temporary.replace(self.config_file)
         return document
 
+    @property
+    def env_root(self):
+        if self.data_dir.name == 'state':
+            return self.data_dir.parent / 'env'
+        return self.data_dir / 'env'
+
     @classmethod
     def load(cls, data_dir: Path | None = None):
         installed = platform_data_dir()
-        legacy = ROOT / '.local'
-        if (installed / 'app.sqlite3').exists() or (installed / 'config.local.json').exists():
-            default = installed
-        elif (legacy / 'app.sqlite3').exists() or (ROOT / 'config.local.json').exists():
-            default = legacy
+        base = Path(data_dir or os.environ.get('AI_EXP_DATA_DIR', installed)).expanduser().resolve()
+        layered_state = base / 'state'
+        if (layered_state / 'app.sqlite3').exists() or (layered_state / 'config.local.json').exists() or (layered_state / 'machines.json').exists():
+            directory = layered_state
+            cache_default = base / 'cache' / 'gpu_downloads'
+            config_default = layered_state / 'config.local.json'
         else:
-            default = installed
-        directory = Path(data_dir or os.environ.get('AI_EXP_DATA_DIR', default)).expanduser().resolve()
-        cache_default = ROOT / 'gpu_downloads' if directory == ROOT / '.local' else directory / 'gpu_downloads'
-        config_default = ROOT / 'config.local.json' if directory == ROOT / '.local' else directory / 'config.local.json'
+            directory = base
+            cache_default = directory / 'gpu_downloads'
+            config_default = directory / 'config.local.json'
         path = Path(os.environ.get('AI_EXP_CONFIG_FILE', config_default)).expanduser().resolve()
         directory.mkdir(parents=True, exist_ok=True)
         cache = Path(os.environ.get('AI_EXP_CACHE_ROOT', cache_default)).expanduser().resolve()
         return cls(directory, cache, web_root=Path(os.environ.get('AI_EXP_WEB_ROOT', ROOT / 'web' / 'dist')).resolve(), port=int(os.environ.get('AI_EXP_PORT', '8765')), config_file=path)
+
+
+def migrate_data_dir_to_layered(root: Path | None = None) -> dict:
+    """Losslessly reorganize a flat AI Experiment data directory into state/, env/, and cache/."""
+    import shutil
+
+    base = Path(root or platform_data_dir()).expanduser().resolve()
+    state_dir = base / 'state'
+    env_dir = base / 'env'
+    cache_dir = base / 'cache'
+    if (state_dir / 'app.sqlite3').exists() or (state_dir / 'config.local.json').exists():
+        env_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return {'migrated': False, 'reason': 'already_layered', 'root': str(base)}
+
+    state_items = [
+        'app.sqlite3', 'app.sqlite3-wal', 'app.sqlite3-shm', 'config.local.json',
+        'machines.json', 'machines', 'desktop-token', 'service.json', 'service.lock',
+        'service.log', 'native.lock', 'run-waits', 'tasks', 'backups',
+        'matrix-sources.json', 'workbench-mode.json', 'agent.pyz',
+    ]
+    cache_items = ['gpu_downloads', 'file-indexes']
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    env_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    moved_state: list[str] = []
+    moved_cache: list[str] = []
+    for name in state_items:
+        src = base / name
+        dst = state_dir / name
+        if src.exists() and not dst.exists():
+            shutil.move(str(src), str(dst))
+            moved_state.append(name)
+    for name in cache_items:
+        src = base / name
+        dst = cache_dir / name
+        if src.exists() and not dst.exists():
+            shutil.move(str(src), str(dst))
+            moved_cache.append(name)
+    machines_file = state_dir / 'machines.json'
+    if machines_file.is_file():
+        try:
+            raw = json.loads(machines_file.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                old_prefix = str(base / 'machines')
+                new_prefix = str(state_dir / 'machines')
+                changed = False
+                for row in raw.values():
+                    if not isinstance(row, dict):
+                        continue
+                    for field in ('data_dir', 'config_file', 'cache_root'):
+                        val = row.get(field)
+                        if not isinstance(val, str):
+                            continue
+                        if field == 'data_dir' and val == str(base):
+                            row[field] = str(state_dir)
+                            changed = True
+                        elif field == 'config_file' and val == str(base / 'config.local.json'):
+                            row[field] = str(state_dir / 'config.local.json')
+                            changed = True
+                        elif field == 'cache_root' and val == str(base / 'gpu_downloads'):
+                            row[field] = str(cache_dir / 'gpu_downloads')
+                            changed = True
+                        elif val.startswith(old_prefix):
+                            row[field] = new_prefix + val[len(old_prefix):]
+                            changed = True
+                if changed:
+                    machines_file.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        except (OSError, ValueError):
+            pass
+    # Rewrite stored local cache/machine paths inside SQLite documents so history & Matrix find moved files.
+    import sqlite3
+    old_gpu, new_gpu = str(base / 'gpu_downloads'), str(cache_dir / 'gpu_downloads')
+    old_mach, new_mach = str(base / 'machines'), str(state_dir / 'machines')
+    for db in [state_dir / 'app.sqlite3', *sorted((state_dir / 'machines').glob('*/app.sqlite3'))]:
+        if not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(str(db), timeout=5.0)
+            cur = con.cursor()
+            cols = [r[1] for r in cur.execute('PRAGMA table_info(documents)').fetchall()]
+            if not cols:
+                con.close()
+                continue
+            val_col = 'data' if 'data' in cols else cols[-1]
+            rows = cur.execute(
+                f'SELECT kind, id, {val_col} FROM documents WHERE {val_col} LIKE ? OR {val_col} LIKE ?',
+                (f'%{old_gpu}%', f'%{old_mach}%'),
+            ).fetchall()
+            for kind, doc_id, payload in rows:
+                fixed = payload.replace(old_gpu, new_gpu).replace(old_mach, new_mach)
+                if fixed != payload:
+                    cur.execute(f'UPDATE documents SET {val_col} = ? WHERE kind = ? AND id = ?', (fixed, kind, doc_id))
+            con.commit()
+            con.close()
+        except (OSError, sqlite3.Error):
+            pass
+    return {
+        'migrated': True,
+        'root': str(base),
+        'state_dir': str(state_dir),
+        'env_dir': str(env_dir),
+        'cache_dir': str(cache_dir),
+        'moved_state': moved_state,
+        'moved_cache': moved_cache,
+    }
 
 
 def platform_data_dir():

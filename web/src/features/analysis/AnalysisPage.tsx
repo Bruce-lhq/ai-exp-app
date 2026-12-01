@@ -1,3 +1,4 @@
+import { getActiveMachine, machineStorage } from "../../app/machine";
 import { useEffect, useState } from "react";
 import { Download, GripVertical, SlidersHorizontal } from "lucide-react";
 import { api, items } from "../../app/api";
@@ -9,13 +10,15 @@ import {
   type ChartSettings,
   type Series,
 } from "./ExperimentChart";
+import { ChartTitleInputs, normalizeChartTitle } from "./ChartTitleInputs";
 import { useSharedPlotView } from "./useSharedPlotView";
 import { TablePanel } from "./TablePanel";
 import { curveMetricOptions } from "./metrics";
+import { curveAxes, axisTitle, normalizeAxis, snapshotCaption } from "./axes";
 const initial: ChartSettings = {
   metric: "val_ppl",
   xAxis: "tokens",
-  title: "验证集困惑度",
+  title: "",
   xLabel: "Trained tokens (B)",
   yLabel: "val_ppl",
   xScale: "linear",
@@ -23,19 +26,19 @@ const initial: ChartSettings = {
   width: 1536,
   height: 1044,
   pixelRatio: 1.5,
-  xMin: 0,
-  xMax: 10.75,
+  xMin: undefined,
+  xMax: undefined,
 };
 function initialSettings(): ChartSettings {
-  const raw = localStorage.getItem("analysis.settings") || "{}";
+  const raw = machineStorage.getItem("analysis.settings") || "{}";
   let saved: Partial<ChartSettings> = {};
   try { saved = JSON.parse(raw); } catch { saved = {}; }
-  if (localStorage.getItem("analysis.settings.v2") !== "1") {
-    localStorage.setItem("analysis.settings.v2", "1");
+  if (machineStorage.getItem("analysis.settings.v2") !== "1") {
+    machineStorage.setItem("analysis.settings.v2", "1");
     saved.yScale = "logarithmic";
   }
-  if (localStorage.getItem("analysis.settings.v3") !== "1") {
-    localStorage.setItem("analysis.settings.v3", "1");
+  if (machineStorage.getItem("analysis.settings.v3") !== "1") {
+    machineStorage.setItem("analysis.settings.v3", "1");
     saved.xLabel = initial.xLabel;
     saved.width = initial.width;
     saved.height = initial.height;
@@ -43,28 +46,30 @@ function initialSettings(): ChartSettings {
     saved.xMin = initial.xMin;
     saved.xMax = initial.xMax;
   }
-  if (localStorage.getItem("analysis.settings.v4") !== "1") {
-    localStorage.setItem("analysis.settings.v4", "1");
+  if (machineStorage.getItem("analysis.settings.v4") !== "1") {
+    machineStorage.setItem("analysis.settings.v4", "1");
     saved.height = Math.round((saved.width || initial.width) * 1401 / 2061);
   }
-  return { ...initial, ...saved };
+  return normalizeChartTitle(normalizeAxis({ ...initial, ...saved }));
 }
 function initialAppearance(): Record<string, { name?: string; color?: string; order?: number }> {
-  try { return JSON.parse(localStorage.getItem("analysis.appearance") || "{}"); } catch { return {}; }
+  try { return JSON.parse(machineStorage.getItem("analysis.appearance") || "{}"); } catch { return {}; }
 }
 function initialIds(): string[] {
   try {
-    const value = JSON.parse(localStorage.getItem("analysis.ids") || "[]");
+    const value = JSON.parse(machineStorage.getItem("analysis.ids") || "[]");
     return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
   } catch {
     return [];
   }
 }
 let lastPlot: { key: string; series: Series[]; warnings: string[]; metrics: string[] } | undefined;
-const plotKey = (ids: string[], settings: ChartSettings) => JSON.stringify([ids, settings.metric, settings.xAxis]);
+const plotKey = (ids: string[], settings: ChartSettings) => JSON.stringify([getActiveMachine(), ids, settings.metric, settings.xAxis]);
 export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
   const [view, setView] = useState<"plot" | "table">("plot");
   const [plotLoading, setPlotLoading] = useState(false);
+  const [multiMachineAvailable, setMultiMachineAvailable] = useState(false);
+  const [crossMachine, setCrossMachine] = useState(false);
   const [history, setHistory] = useState<any[]>([]),
     [ids, setIds] = useState<string[]>(initialIds),
     [settings, setSettings] = useState<ChartSettings>(initialSettings),
@@ -76,24 +81,34 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
     [appearanceDrag, setAppearanceDrag] = useState("");
   useSharedPlotView(settings, appearance, setSettings, setAppearance, notify);
   useEffect(() => {
-    localStorage.setItem("analysis.appearance", JSON.stringify(appearance));
+    machineStorage.setItem("analysis.appearance", JSON.stringify(appearance));
   }, [appearance]);
   useEffect(() => {
-    const refresh = () => api("/api/history")
+    api<{ names: string[] }>("/api/machines", undefined, "GET", { background: true })
+      .then((res) => setMultiMachineAvailable((res.names?.length ?? 0) > 1))
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    const endpoint = crossMachine ? "/api/fleet/history" : "/api/history";
+    const refresh = () => api(endpoint)
       .then((x) => {
         const visible = items(x).filter((h) => h.visibility !== "archived");
         setHistory(visible);
         const available = new Set(visible.map((h) => h.id));
-        setIds((current) => current.filter((id) => available.has(id)));
+        setIds((current) => current.filter((id) => available.has(id) || (crossMachine && id.includes(":"))));
       })
       .catch((e) => notify(e.message));
     refresh();
     window.addEventListener("workspace-sync-changed", refresh);
-    return () => window.removeEventListener("workspace-sync-changed", refresh);
-  }, []);
+    window.addEventListener("history-order-changed", refresh);
+    return () => {
+      window.removeEventListener("workspace-sync-changed", refresh);
+      window.removeEventListener("history-order-changed", refresh);
+    };
+  }, [crossMachine]);
   useEffect(() => {
-    localStorage.setItem("analysis.ids", JSON.stringify(ids));
-    localStorage.setItem("analysis.settings", JSON.stringify(settings));
+    machineStorage.setItem("analysis.ids", JSON.stringify(ids));
+    machineStorage.setItem("analysis.settings", JSON.stringify(settings));
   }, [JSON.stringify(ids), JSON.stringify(settings)]);
   useEffect(() => {
     let alive = true;
@@ -105,14 +120,6 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
     })
       .then((x) => {
         if (alive) {
-          const axes: string[] = x.axes || [];
-          const axis = axes.length && !axes.includes(settings.xAxis) ? (axes.includes("step") ? "step" : axes[0]) : settings.xAxis;
-          if (axis !== settings.xAxis) {
-            setSettings((current) => ({ ...current, xAxis: axis,
-              xLabel: axis === "tokens" ? "Trained tokens (B)" : axis === "step" ? "训练 step" : "有效训练耗时 (s)",
-              xMin: undefined, xMax: undefined,
-            }));
-          }
           const snapshot = {key: plotKey(ids, settings), series: x.series || [],
             warnings: (x.warnings || []).map((w: any) => w.message || w),
             metrics: curveMetricOptions(x.metrics || [])};
@@ -121,7 +128,7 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
           setWarnings(snapshot.warnings);
           setMetrics(snapshot.metrics);
           if (!snapshot.metrics.includes(settings.metric)) {
-            setSettings((current) => ({ ...current, metric: snapshot.metrics[0] }));
+            setSettings((current) => normalizeChartTitle({ ...current, metric: snapshot.metrics[0] }));
           }
         }
       })
@@ -135,7 +142,7 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
     };
   }, [JSON.stringify(ids), settings.metric, settings.xAxis, JSON.stringify(history.map((h) => [h.id, h.content_revision]))]);
   const change = (p: Partial<ChartSettings>) =>
-    setSettings((s) => ({ ...s, ...p }));
+    setSettings((s) => normalizeChartTitle({ ...s, ...p }));
   const nonpositive = series.some((s) =>
     s.points.some(
       (p) =>
@@ -163,6 +170,16 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
             选择历史实验 <span className="count">{ids.length}</span>
           </summary>
           <div>
+            {multiMachineAvailable && (
+              <label className="check" style={{ marginBottom: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={crossMachine}
+                  onChange={(e) => setCrossMachine(e.target.checked)}
+                />
+                跨全部 GPU 服务器选择历史
+              </label>
+            )}
             {!history.length ? (
               <p className="muted">先到历史管理导入实验。</p>
             ) : (
@@ -191,7 +208,8 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
               value={settings.metric}
               onChange={(e) =>
                 change({ metric: e.target.value, yLabel: e.target.value,
-                  yScale: e.target.value.toLowerCase().includes('ppl') ? 'logarithmic' : 'linear' })
+                  yScale: e.target.value.toLowerCase().includes('ppl') ? 'logarithmic' : 'linear',
+                  yMin: e.target.value.endsWith('_cosine') ? -1 : undefined, yMax: e.target.value.endsWith('_cosine') ? 1 : undefined })
               }
             >
               {metrics.map((m) => (
@@ -207,29 +225,17 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
               onChange={(e) =>
                 change({
                   xAxis: e.target.value,
-                  xLabel: {
-                    tokens: "Trained tokens (B)",
-                    step: "训练 step",
-                    elapsed_s: "有效训练耗时 (s)",
-                  }[e.target.value],
-                  ...(e.target.value === "tokens"
-                    ? { xMin: 0, xMax: 10.75 }
-                    : { xMin: undefined, xMax: undefined }),
+                  xLabel: axisTitle(e.target.value),
+                  xScale: "linear",
+                  xMin: undefined,
+                  xMax: undefined,
                 })
               }
             >
-              <option value="tokens">训练 tokens</option>
-              <option value="step">step</option>
-              <option value="elapsed_s">实际训练耗时</option>
+              {curveAxes.map((axis) => <option key={axis.value} value={axis.value}>{axis.label}</option>)}
             </select>
           </label>
-          <label>
-            图标题
-            <input
-              value={settings.title}
-              onChange={(e) => change({ title: e.target.value })}
-            />
-          </label>
+          <ChartTitleInputs metric={settings.metric} settings={settings} onChange={change} />
           <button onClick={() => setAdvanced(!advanced)}>
             <SlidersHorizontal size={15} />
             图表设置
@@ -243,6 +249,7 @@ export function AnalysisPage({ notify }: { notify: (s: string) => void }) {
             下载 PNG
           </button>
         </div>
+        {settings.xAxis !== "tokens" && snapshotCaption(series) && <small className="muted">最新训练日志窗口：{snapshotCaption(series)}</small>}
         {advanced && (
           <div className="chart-controls">
             {(["x", "y"] as const).map((axis) => (

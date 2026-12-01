@@ -11,12 +11,16 @@ from ai_exp_app.config import local_settings
 def remote(alias, operation, payload, request_id=None):
     from ai_exp_app.transport.ssh import call_remote
     try:
-        return call_remote(alias, {"version": 1, "request_id": request_id or str(uuid.uuid4()), "operation": operation, "payload": payload}, timeout_s=150 if operation in {'checkpoint_preview', 'submit', 'resume'} else 40)
+        timeout = (payload.get('timeout_s', 1800) + 15 if operation == 'reconfigure_wait' else
+                   180 if operation in {'reconfigure_preview', 'run_reconfigure'} else
+                   150 if operation in {'checkpoint_preview', 'submit', 'resume', 'queue_edit_save'} else 40)
+        return call_remote(alias, {"version": 1, "request_id": request_id or str(uuid.uuid4()), "operation": operation, "payload": payload}, timeout_s=timeout)
     except Exception as exc:
         detail = str(exc)
         if getattr(exc, 'details', None):
             detail += '\n' + str(exc.details)
-        status = 409 if getattr(exc, 'code', '') in {'REVISION_CONFLICT','QUEUE_AHEAD','QUEUE_PAUSED','RESOURCE_UNAVAILABLE','REQUEST_CONFLICT','QUEUE_STATE'} else 502
+        code = getattr(exc, 'code', '')
+        status = 409 if code in {'REVISION_CONFLICT','QUEUE_AHEAD','QUEUE_PAUSED','RESOURCE_UNAVAILABLE','REQUEST_CONFLICT','QUEUE_STATE','EDIT_LOCKED','EDIT_CONFLICT'} else 422 if code in {'RESULT_OPTIONS', 'RESULT_TASK', 'RESULT_PATH'} else 502
         raise HTTPException(status, detail) from exc
 
 
@@ -36,12 +40,31 @@ def project_payload(store, project):
             "data_root": config.get("data_root", settings["remote_data_root"])}
 
 
-def validate_schema(schema, parameters):
+def validate_schema(schema, parameters, *, is_resume=False):
     integration = schema.get("integration", {})
     workers_parameter = integration.get("runtime", {}).get("workers_parameter")
     return validate_parameters(schema["fields"], parameters,
                                controlled_keys=schema.get("controlled_keys", []),
-                               workers_parameter=workers_parameter)
+                               workers_parameter=workers_parameter, is_resume=is_resume)
+
+
+def resume_draft(store, project, ticket):
+    if not ticket:
+        return None
+    draft = store.get("resume_drafts", ticket)
+    if not draft or draft["ssh_alias"] != project["ssh_alias"]:
+        raise HTTPException(422, "续跑来源无效，请从云端历史重新载入")
+    return draft
+
+
+def schema_environment(schema):
+    from ai_exp_app.task_project import validate_environment
+    try:
+        environment = {**validate_environment(schema.get('integration', {}).get('environment'), task=False),
+                       **validate_environment(schema.get('config', {}).get('environment'), task=False)}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {**schema, 'environment': environment}
 
 
 def schema_for(store, id, code=None, refresh=False):
@@ -49,12 +72,12 @@ def schema_for(store, id, code=None, refresh=False):
     code = code or project.get("code", {"kind": "working_tree", "ref": None})
     cached = store.get("schemas", id)
     if not refresh and cached and cached.get("code") == code and cached.get("config", {}) == project.get("config", {}):
-        return cached
+        return schema_environment(cached)
     result = remote(project["ssh_alias"], "read_schema", {**project_payload(store, project), "code": code})
     fields = result.get("fields", result.get("schema", []))
     if not isinstance(fields, list):
         raise HTTPException(502, "远端没有返回可用参数定义")
-    result = {**result, "fields": fields, "code": code, "config": project.get("config", {})}
+    result = schema_environment({**result, "fields": fields, "code": code, "config": project.get("config", {})})
     store.put("schemas", id, result)
     project["code"] = code
     store.put("projects", id, project)
@@ -166,6 +189,18 @@ def create_router(store):
         preset = owned_preset(id, pid)
         return save_preset(id, {**preset, **body}, pid)
 
+    @router.patch("/projects/{id}/presets/{pid}")
+    def rename_preset(id: str, pid: str, body: dict):
+        name = str(body.get("name", "")).strip()
+        if not name:
+            raise HTTPException(422, "参数组名称不能为空")
+        with store.lock:
+            preset = owned_preset(id, pid)
+            if any(p["project_id"] == id and p["name"] == name and p["id"] != pid
+                   for p in store.list("presets")):
+                raise HTTPException(409, "已有同名参数组")
+            return store.put("presets", pid, {**preset, "name": name})
+
     @router.delete("/projects/{id}/presets/{pid}")
     def delete_preset(id: str, pid: str):
         owned_preset(id, pid)
@@ -188,7 +223,12 @@ def create_router(store):
 
     @router.post("/projects/{id}/parameters/validate")
     def validate(id: str, body: dict):
-        return validate_schema(schema_for(store, id), body.get("parameters", body))
+        project = project_or_404(store, id)
+        draft = resume_draft(store, project, body.get("resume_ticket"))
+        schema = schema_for(store, id, body.get("code"))
+        return {**validate_schema(schema, body.get("parameters", body), is_resume=draft is not None),
+                'schema': {'fields': schema['fields'], 'preview': schema.get('preview'),
+                           'workers_parameter': schema.get('integration', {}).get('runtime', {}).get('workers_parameter')}}
 
     @router.get("/projects/{id}/editor-initial")
     def initial(id: str):

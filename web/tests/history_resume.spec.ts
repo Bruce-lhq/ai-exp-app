@@ -58,3 +58,30 @@ test('remote history loads resume into editor and submits using Start', async ({
   await expect.poll(() => submitted?.resume_ticket).toBe('ticket');
   expect(submitted.parameters.runtime.gpu_count).toBe(4);
 });
+
+test('history uses its project and replaces a stale editor schema without resetting cosine 0.8', async ({page}) => {
+  const fresh=[{key:'ca_lambda_warmup',kind:'number',default:.1,has_default:true},
+    {key:'ca_lambda_warmup_mode',kind:'string',default:'linear',has_default:true,choices:['linear','cosine']},
+    {key:'ca_lambda_gate',kind:'string',default:'off',has_default:true,choices:['off','clip','sigmoid']}];
+  await page.route('**/api/**',async route=>{
+    const path=new URL(route.request().url()).pathname;let body:any=[];
+    if(path==='/api/projects')body=[{id:'old',name:'Other',is_default:true},{id:'lora',name:'LoRA'}];
+    if(path==='/api/history')body=[{id:'h',name:'cosine 0.8',project_id:'lora',runtime:{gpu_count:1},parameters:{ca_lambda_warmup:.8,ca_lambda_warmup_mode:'cosine',ca_lambda_gate:false}}];
+    if(path.endsWith('/schema'))body={fields:[fresh[0]]};
+    if(path.endsWith('/editor-initial'))body={training:{ca_lambda_warmup:.1},runtime:{gpu_count:1}};
+    if(path.endsWith('/parameter-display'))body={};
+    if(path.endsWith('/parameters/validate')){
+      expect(path).toBe('/api/projects/lora/parameters/validate');const p=route.request().postDataJSON().parameters;
+      expect(p.training.ca_lambda_warmup).toBe(.8);expect(p.training.ca_lambda_warmup_mode).toBe('cosine');
+      body={parameters:{...p,training:{...p.training,ca_lambda_gate:'off'}},schema:{fields:fresh},errors:[],warnings:[]};
+    }
+    if(path==='/api/queue')body={runs:[]};
+    await route.fulfill({json:body});
+  });
+  await page.goto('/');await page.getByRole('button',{name:'历史管理',exact:true}).click();
+  await page.getByRole('button',{name:'载入参数到编辑区',exact:true}).click();
+  await expect(page.getByLabel('常用项目')).toHaveValue('lora');
+  await expect(page.getByLabel('ca_lambda_warmup',{exact:true})).toHaveValue('0.8');
+  await expect(page.getByLabel('ca_lambda_warmup_mode',{exact:true})).toHaveValue('cosine');
+  await expect(page.getByLabel('ca_lambda_gate',{exact:true}).locator('option')).toHaveText(['off','clip','sigmoid']);
+});

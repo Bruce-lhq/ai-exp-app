@@ -193,7 +193,7 @@ test("history, notification, chart and table controls complete without a blank s
 
   await page.getByRole("button", { name: "画图与列表", exact: true }).click();
   await expect(page.getByRole("img", { name: "val_ppl 实验曲线" })).toBeVisible();
-  await page.getByLabel("图标题", { exact: true }).fill("自定义标题");
+  await page.getByLabel("标题前缀", { exact: true }).fill("自定义标题");
   await page.getByRole("button", { name: "图表设置" }).click();
   await page.getByLabel("Y 轴标题").fill("Validation PPL");
   await page.getByLabel("指标", { exact: true }).selectOption("R_min");
@@ -285,7 +285,8 @@ test("directory import, remove, permanent delete and damaged browser cache stay 
   await original.getByRole("button", { name: "从历史移除" }).click();
   await expect(original).toHaveCount(0);
   const imported = page.locator(".history-card").filter({ hasText: "source-2" });
-  await imported.getByTitle("永久删除缓存文件").click();
+  await imported.getByTitle("删除实验文件").click();
+  await page.getByRole("button", { name: "本地缓存", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "永久删除文件" })).toBeVisible();
   await page.getByRole("button", { name: "确认永久删除" }).click();
   await expect.poll(() => confirmations).toEqual([{ confirmation_token: "safe-token" }]);

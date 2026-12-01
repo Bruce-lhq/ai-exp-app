@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-test('stopped managed run has confirmed delete and cancel keeps it', async ({ page }) => {
+test('stopped managed run deletes with one click and no confirmation or log download', async ({ page }) => {
   let removed = false;
   let logRequests = 0;
   await page.route('**/api/**', async route => {
@@ -23,12 +23,10 @@ test('stopped managed run has confirmed delete and cancel keeps it', async ({ pa
   await expect(page.getByRole('button', {name:'删除 当前训练 的监控记录',exact:true})).toHaveCount(0);
   await expect(page.getByRole('button', {name:'删除 正在启动 的监控记录',exact:true})).toBeDisabled();
   await remove.click();
-  await page.getByRole('button', {name:'取消',exact:true}).click();
-  expect(removed).toBe(false);
-  expect(logRequests).toBe(0);
-  await remove.click();
-  await page.getByRole('button', {name:'确认删除记录',exact:true}).click();
   await expect(page.getByRole('button', {name:/2B 已停止实验/})).toHaveCount(0);
+  await expect.poll(() => removed).toBe(true);
+  expect(logRequests).toBe(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
 test('slow deletion hides immediately, stale refresh stays hidden, failure restores record', async ({ page }) => {
@@ -49,7 +47,6 @@ test('slow deletion hides immediately, stale refresh stays hidden, failure resto
   await page.goto('/');
   const remove = page.getByRole('button', {name:'删除 慢速删除测试 的监控记录',exact:true});
   await remove.click();
-  await page.getByRole('button', {name:'确认删除记录',exact:true}).click();
   await expect(remove).toHaveCount(0);
   await expect(page.getByRole('button', {name:'确认删除记录',exact:true})).toHaveCount(0);
   await expect(page.getByText('正在从云端更新…', {exact:true})).toHaveCount(0);

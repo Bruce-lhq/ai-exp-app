@@ -8,7 +8,7 @@ import uuid
 
 KINDS = ('projects', 'history', 'presets', 'templates', 'preferences', 'last_runs', 'shared_view')
 PROJECT_CONFIG = ('python', 'runs_root', 'data_root', 'integration', 'exclusions')
-CHART_SETTINGS = ('metric', 'xAxis', 'title', 'xLabel', 'yLabel', 'xScale', 'yScale', 'width', 'height', 'pixelRatio', 'xMin', 'xMax', 'yMin', 'yMax')
+CHART_SETTINGS = ('metric', 'xAxis', 'title', 'titlePrefix', 'titleOverrides', 'xLabel', 'yLabel', 'xScale', 'yScale', 'width', 'height', 'pixelRatio', 'xMin', 'xMax', 'yMin', 'yMax')
 
 
 def _dump(value):
@@ -104,7 +104,9 @@ class SyncEngine:
                 return None
             value = {'parameters': deepcopy(data.get('parameters', {}))}
         elif kind == 'preferences':
-            if local_id.startswith('parameters:'):
+            if local_id == 'history_order':
+                key, value = local_id, {'keys': deepcopy(data.get('keys', []))}
+            elif local_id.startswith('parameters:'):
                 project = self._project_id(state, local_id.removeprefix('parameters:'))
                 if not project:
                     return None

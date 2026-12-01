@@ -73,8 +73,14 @@ def validate(run, checkpoint_path=None):
                    runtime=dict(gpu_count=run['gpu_count']),snapshot=run['snapshot']))
     if value['runtime']['gpu_count'] != run['gpu_count']:
         raise AgentError('CHECKPOINT_INCOMPLETE','严格续跑不能改变 GPU 数量')
-    saved = value['training']
-    changed = [key for key,value in run['parameters']['training'].items() if key not in saved or saved[key] != value]
+    from .parameter_values import comparable_parameters
+    fields = run['schema'].get('fields', [])
+    try:
+        saved = comparable_parameters(value['training'], fields)
+        requested = comparable_parameters(run['parameters']['training'], fields)
+    except (ValueError, TypeError) as exc:
+        raise AgentError('CHECKPOINT_INCOMPLETE', '训练参数与 checkpoint 不一致', str(exc)) from exc
+    changed = [key for key, parameter in requested.items() if key not in saved or saved[key] != parameter]
     if changed:
         raise AgentError('CHECKPOINT_INCOMPLETE','训练参数与 checkpoint 不一致',changed)
     return value

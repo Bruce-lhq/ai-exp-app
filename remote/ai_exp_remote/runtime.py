@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from .launcher import build_launch
+from . import elastic
 from .runner import alive, stop_attempt
 from .scheduler import gpu_status, schedule_head
 from .state import atomic_json, emit, Store
@@ -55,8 +56,7 @@ def pause_failure(state, run, reason):
     run['ended_at'] = time.time()
     run['error'] = reason
     emit(state, 'failed', run, {'reason': reason})
-    state['paused'] = True
-    emit(state, 'queue_paused', run, {'reason': reason})
+    # 失败不再暂停队列：直接跳到下一个任务，避免无人值守的整夜空转。
     write_metadata(run)
 
 def write_metadata(run):
@@ -79,6 +79,38 @@ def write_metadata(run):
         'id', 'run_id', 'display_name', 'status', 'project_id', 'attempt_id', 'attempts',
         'stop_tokens', 'ended_at', 'created_at', 'gpu_count')})
 
+def launch_run(state, store, run, gpu_ids):
+    """Remove a queued run from state['queue'], persist its attempt, and spawn the worker."""
+    state['queue'].remove(run['run_id'])
+    run.update(status='starting', gpu_ids=list(gpu_ids), attempt_id=str(uuid.uuid4()), attempt_started_at=time.time(), stop_requested=None)
+    folder = store.root / 'attempts' / run['attempt_id']
+    folder.mkdir(parents=True)
+    run['attempt_dir'] = str(folder)
+    run.pop('identity', None)
+    metrics = Path(run['remote_path']) / 'metrics.jsonl'
+    with metrics.open('rb') if metrics.exists() else open(os.devnull, 'rb') as stream:
+        source_index = sum(1 for _ in stream)
+    run.setdefault('attempts', []).append(dict(
+        id=run['attempt_id'], source_index=source_index, attempt_id=run['attempt_id'],
+        started_at=run['attempt_started_at'], resume_tokens=run.get('resume_tokens'),
+        metrics_start_offset=metrics.stat().st_size if metrics.exists() else 0,
+    ))
+    run['attempts'][-1].update(
+        resume_step=run.get('resume_step'), gpu_ids=run['gpu_ids'],
+        snapshot={key: run['snapshot'].get(key) for key in ('id', 'path')},
+    )
+    if 'pending_elapsed_offset' in run:
+        run['attempts'][-1].update(elapsed_offset=run.pop('pending_elapsed_offset'), elapsed_clock='attempt')
+    elastic.publish(run)
+    spec = build_launch(run['project'], run, run['gpu_ids'])
+    atomic_json(folder / 'spec.json', spec)
+    # Persist before Popen. A missing handshake fails after restart instead of double-starting.
+    atomic_json(store.root / 'state.json', state)
+    subprocess.Popen(worker_command('attempt', str(folder / 'spec.json')), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    register_manifest(run)
+    return run
+
+
 def tick(store):
     with store.transaction() as state:
         for run in state['runs'].values():
@@ -92,7 +124,7 @@ def tick(store):
                     run['status'] = 'running'
                     emit(state, 'started', run, dict(parameters=run['parameters'], project_id=run['project_id'], code=run['code'], gpu_ids=run['gpu_ids']))
             ended = json.loads(exit_file.read_text()) if exit_file.exists() else None
-            if not ended and run.get('stop_requested') and run.get('identity'):
+            if not ended and run.get('stop_requested') and run.get('identity') and not run.get('reconfigure_operation_id'):
                 stop_attempt(run['identity'])
                 if time.time() - run['stop_requested'] > 20 and alive(run['identity']):
                     os.killpg(run['identity']['pgid'], signal.SIGKILL)
@@ -101,8 +133,11 @@ def tick(store):
                 supervisor = folder / 'supervisor.json'
                 lost = not supervisor.exists() or not alive(json.loads(supervisor.read_text()))
                 if lost and run.get('identity') and alive(run['identity']):
-                    stop_attempt(run['identity'])
-                    continue
+                    if not run.get('reconfigure_operation_id'):
+                        stop_attempt(run['identity'])
+                        continue
+                    # Relocation already sent its single safe-stop signal; never resend.
+                    lost = False
             if ended or lost:
                 success = ended and ended['exit_code'] == 0 and not run.get('stop_requested')
                 run['status'] = 'completed' if success else 'stopped' if run.get('stop_requested') else 'failed'
@@ -115,10 +150,10 @@ def tick(store):
                     if attempt['attempt_id'] == run['attempt_id']:
                         attempt.update(ended_at=run['ended_at'], status=run['status'], exit=ended)
                 emit(state, run['status'], run)
-                if run['status'] == 'failed':
-                    state['paused'] = True
-                    emit(state, 'queue_paused', run, {'reason': 'experiment_failed'})
+                # 失败不暂停队列：调度循环会继续取下一个任务。
             write_metadata(run)
+        from .reconfigure import advance
+        advance(state, store)
         try:
             devices = gpu_status()
         except Exception as exc:
@@ -130,31 +165,27 @@ def tick(store):
         reserved = {gpu for r in state['runs'].values() if r['status'] in ACTIVE for gpu in r.get('gpu_ids', [])}
         available = [d['index'] for d in devices if d['available'] and d['index'] not in reserved]
         while True:
-            decision = schedule_head([state['runs'][x] for x in state['queue']], available, state['paused'])
+            operations = state.get('reconfigurations', {})
+            relocating = [state['runs'][x] for x in state['queue']
+                          if operations.get(state['runs'][x].get('reconfigure_operation_id'), {}).get('phase') == 'queued']
+            decision = next((chosen for run in relocating
+                             if (chosen := schedule_head([run], available, state['paused']))), None)
+            if not decision:
+                reserved_targets = {g for operation in operations.values()
+                                    if operation['phase'] in ('stopping', 'queued', 'starting')
+                                    for g in operation['target_gpu_ids']}
+                ordinary = [state['runs'][x] for x in state['queue'] if state['runs'][x] not in relocating]
+                decision = schedule_head(ordinary, [g for g in available if g not in reserved_targets], state['paused'])
             if not decision:
                 break
             run = state['runs'][decision['run_id']]
-            state['queue'].pop(0)
-            run.update(status='starting', gpu_ids=decision['gpu_ids'], attempt_id=str(uuid.uuid4()), attempt_started_at=time.time(), stop_requested=None)
-            folder = store.root / 'attempts' / run['attempt_id']
             try:
-                folder.mkdir(parents=True)
-                run['attempt_dir'] = str(folder)
-                run.pop('identity', None)
-                metrics = Path(run['remote_path']) / 'metrics.jsonl'
-                with metrics.open('rb') if metrics.exists() else open(os.devnull, 'rb') as stream:
-                    source_index = sum(1 for _ in stream)
-                run.setdefault('attempts', []).append(dict(id=run['attempt_id'], source_index=source_index, attempt_id=run['attempt_id'], started_at=run['attempt_started_at'], resume_tokens=run.get('resume_tokens'), metrics_start_offset=metrics.stat().st_size if metrics.exists() else 0))
-                spec = build_launch(run['project'], run, run['gpu_ids'])
-                atomic_json(folder / 'spec.json', spec)
-                # Persist before Popen. A missing handshake fails after restart instead of double-starting.
-                atomic_json(store.root / 'state.json', state)
-                subprocess.Popen(worker_command('attempt', str(folder / 'spec.json')), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                launch_run(state, store, run, decision['gpu_ids'])
             except Exception as exc:
                 pause_failure(state, run, 'launch_failed: ' + str(exc))
                 break
-            register_manifest(run)
             available = [x for x in available if x not in run['gpu_ids']]
+        elastic.grow(state, store, available)
 
 def daemon(root):
     import fcntl

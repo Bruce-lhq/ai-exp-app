@@ -41,6 +41,9 @@ export function TablePanel({
   const [templateLoaded, setTemplateLoaded] = useState(false);
   const [columnKind, setColumnKind] = useState("parameter");
   const [metricChoice, setMetricChoice] = useState("val_ppl");
+  const [deltaParent, setDeltaParent] = useState("");
+  const deltaCandidates = columns.filter((c) => c.kind === "metric" && !columns.some((d) => d.kind === "metric_delta" && d.parent_id === c.id));
+  const selectedDeltaParent = deltaCandidates.some((c) => c.id === deltaParent) ? deltaParent : deltaCandidates[0]?.id || "";
   const [parameterEdits, setParameterEdits] = useState<Record<string, Record<string, string>>>({});
   const [parameterRevision, setParameterRevision] = useState(0);
   function originalParameter(identity: string, field: string) {
@@ -54,13 +57,24 @@ export function TablePanel({
     const value = parameterEdits[identity]?.[field] ?? parameters[field] ?? parameters.training?.[field] ?? parameters.runtime?.[field];
     return value == null ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
   }
-  const parameterFields = [...new Set(history.flatMap((h) => Object.keys(h.parameters?.training || h.parameters || {})))];
+  const selectedHistory = history.filter((h) => ids.includes(h.id));
+  function parameterDiffers(field: string) {
+    return new Set(selectedHistory.map((h) => JSON.stringify(
+      parameterEdits[h.id]?.[field] ?? h.parameters?.training?.[field] ?? h.parameters?.[field],
+    ))).size > 1;
+  }
+  const parameterFields = [...new Set(selectedHistory.flatMap((h) => Object.keys(h.parameters?.training || h.parameters || {})))]
+    .filter(parameterDiffers);
+  const selectedParameterChoice = parameterFields.includes(parameterChoice) ? parameterChoice : "";
   const [rowOrder, setRowOrder] = useState<string[]>(ids), [rowDrag, setRowDrag] = useState(0);
-  const orderedIds = baseline
-    ? [baseline, ...rowOrder.filter((id) => id !== baseline)]
-    : rowOrder;
+  const selectedBaseline = ids.includes(baseline) ? baseline : "";
+  const selectedOrder = [...rowOrder.filter(id => ids.includes(id)), ...ids.filter(id => !rowOrder.includes(id))];
+  const orderedIds = selectedBaseline
+    ? [selectedBaseline, ...selectedOrder.filter((id) => id !== selectedBaseline)]
+    : selectedOrder;
   useEffect(() => {
     setRowOrder(ids);
+    setBaseline(current => ids.includes(current) ? current : "");
   }, [JSON.stringify(ids)]);
   useEffect(() => {
     api("/api/templates")
@@ -88,23 +102,14 @@ export function TablePanel({
     (c) =>
       !difference ||
       c.kind !== "parameter" ||
-      new Set(
-        history
-          .filter((h) => ids.includes(h.id))
-          .map((h) =>
-            JSON.stringify(
-              parameterEdits[h.id]?.[c.field || ""] ?? h.parameters?.training?.[c.field || ""] ??
-                h.parameters?.[c.field || ""],
-            ),
-          ),
-      ).size > 1,
+      parameterDiffers(c.field || ""),
   );
   useEffect(() => {
     let alive = true;
     if (!columns.length) return;
     api("/api/analysis/table", {
       history_ids: orderedIds,
-      baseline_id: baseline || null,
+      baseline_id: selectedBaseline || null,
       columns: effective,
     })
       .then((x) => {
@@ -114,7 +119,7 @@ export function TablePanel({
     return () => {
       alive = false;
     };
-  }, [JSON.stringify(orderedIds), baseline, JSON.stringify(effective), parameterRevision, JSON.stringify(history.map((h) => [h.id, h.content_revision]))]);
+  }, [JSON.stringify(orderedIds), selectedBaseline, JSON.stringify(effective), parameterRevision, JSON.stringify(history.map((h) => [h.id, h.content_revision]))]);
   async function saveParameter(identity: string, field: string, value: string) {
     try {
       await api(`/api/history/${identity}/parameters`, { field, value }, "PATCH");
@@ -188,6 +193,12 @@ export function TablePanel({
     const title = owner?.parameter_labels?.[field] || owner?.parameters?.parameter_labels?.[field] || field;
     setColumns((cs) => [...cs, { id: crypto.randomUUID(), kind: "parameter", field, title }]);
   }
+  function addDelta() {
+    if (!selectedDeltaParent) return;
+    setColumns((cs) => cs.flatMap((c) => c.id === selectedDeltaParent
+      ? [c, { id: crypto.randomUUID(), kind: "metric_delta", parent_id: c.id, title: "△ vs baseline" }]
+      : [c]));
+  }
   return (
     <section className="panel table-panel">
       <div className="panel-heading">
@@ -251,14 +262,14 @@ export function TablePanel({
         <label>
           Baseline
           <select
-            value={baseline}
+            value={selectedBaseline}
             onChange={(e) => {
               setBaseline(e.target.value);
               if (e.target.value) setRowOrder((current) => [e.target.value, ...current.filter((id) => id !== e.target.value)]);
             }}
           >
             <option value="">未选择</option>
-            {history.map((h) => (
+            {history.filter((h) => ids.includes(h.id)).map((h) => (
               <option key={h.id} value={h.id}>
                 {h.name || h.display_name}
               </option>
@@ -345,17 +356,22 @@ export function TablePanel({
               <option value="parameter">超参数</option><option value="metric">指标</option>
             </select></label>
             {columnKind === "parameter" ? <label>选择超参数：
-              <select aria-label="选择超参数列" value={parameterChoice} onChange={(e) => setParameterChoice(e.target.value)}>
+              <select aria-label="选择超参数列" value={selectedParameterChoice} onChange={(e) => setParameterChoice(e.target.value)}>
                 <option value="">请选择</option>
-                {parameterFields.map((field) => { const owner = history.find((h) => h.parameter_labels?.[field] || h.parameters?.parameter_labels?.[field]); return <option key={field} value={field}>{owner?.parameter_labels?.[field] || owner?.parameters?.parameter_labels?.[field] || field}</option>; })}
+                {parameterFields.map((field) => { const owner = selectedHistory.find((h) => h.parameter_labels?.[field] || h.parameters?.parameter_labels?.[field]); return <option key={field} value={field}>{owner?.parameter_labels?.[field] || owner?.parameters?.parameter_labels?.[field] || field}</option>; })}
               </select>
             </label> : <label>选择指标：
               <select aria-label="选择指标列" value={metricChoice} onChange={(e) => setMetricChoice(e.target.value)}>
                 {metricOptions([...metrics, "tokens_per_second"]).map((metric) => <option key={metric} value={metric}>{metric === "tokens_per_second" ? "速度 (tok/s)" : metric}</option>)}
               </select>
             </label>}
-            <button disabled={columnKind === "parameter" && !parameterChoice} onClick={() => columnKind === "parameter" ? addParameter(parameterChoice) : add("metric")}><Plus size={14} />添加</button>
+            <button disabled={columnKind === "parameter" && !selectedParameterChoice} onClick={() => columnKind === "parameter" ? addParameter(selectedParameterChoice) : add("metric")}><Plus size={14} />添加</button>
             <button onClick={() => add("notes")}>备注列</button>
+            <select aria-label="差值对应指标列" value={selectedDeltaParent} disabled={!deltaCandidates.length} onChange={(e) => setDeltaParent(e.target.value)}>
+              {!deltaCandidates.length && <option value="">所有指标均已添加差值列</option>}
+              {deltaCandidates.map((c) => <option key={c.id} value={c.id}>{c.title} ({c.aggregate || "final"})</option>)}
+            </select>
+            <button disabled={!selectedDeltaParent} onClick={addDelta}>△ vs baseline</button>
             <button onClick={() => save(false)}>
               <Save size={14} />
               保存当前模板
